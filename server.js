@@ -2898,14 +2898,14 @@ function epForm(s,e,done){
   var QS=['144p','320p','720p','1080p'];
   var fields=[{k:'thumb',label:'صورة الحلقة (اختياري)',type:'image'},{k:'season',label:'الموسم',type:'number'},{k:'number',label:'رقم الحلقة',type:'number'},
     {k:'title',label:'عنوان الحلقة'},{k:'description',label:'وصف الحلقة',type:'textarea'},{k:'duration',label:'المدة (دقائق)',type:'number'},{k:'date',label:'تاريخ العرض'},
-    {k:'is_new',label:'حلقة جديدة',type:'check'},{k:'player_url',label:'رابط المشغّل الخاص',dir:'ltr',ph:'https://...'}];
+    {k:'is_new',label:'حلقة جديدة',type:'check'},{k:'player_url',label:'رابط المشغّل الخاص',dir:'ltr',ph:'https://...'},{k:'doodstream_url',label:'رابط DoodStream (السيرفر الثاني)',dir:'ltr',ph:'https://...'}];
   QS.forEach(function(q){fields.push({k:'dl_'+q,label:'رابط تنزيل '+q,dir:'ltr',ph:'https://...'})});
   for(var i=0;i<3;i++){fields.push({k:'sl'+i,label:'ترجمة '+(i+1)+' — رمز اللغة (ar/en/tr…)',dir:'ltr'},{k:'su'+i,label:'رابط ملف الترجمة (.srt/.vtt)',dir:'ltr'},{k:'sn'+i,label:'اسم العرض (اختياري)'})}
   var vals=Object.assign({season:1,number:1,is_new:true},e||{});
   if(e){e.sources.forEach(function(x){vals['dl_'+x.quality]=x.url});e.subtitles.forEach(function(t,i){if(i<3){vals['sl'+i]=t.lang;vals['su'+i]=t.url;vals['sn'+i]=t.label}})}
   else vals.number=1;
   var mm=modal(e?'تعديل الحلقة':'حلقة جديدة',form(fields,vals,'حفظ الحلقة',function(v){
-    var o={thumb:v.thumb,season:v.season,number:v.number,title:v.title,description:v.description,duration:v.duration,date:v.date,is_new:v.is_new,player_url:v.player_url,sources:[],subtitles:[]};
+    var o={thumb:v.thumb,season:v.season,number:v.number,title:v.title,description:v.description,duration:v.duration,date:v.date,is_new:v.is_new,player_url:v.player_url,doodstream_url:v.doodstream_url,sources:[],subtitles:[]};
     QS.forEach(function(q){if(v['dl_'+q])o.sources.push({quality:q,url:v['dl_'+q]})});
     for(var i=0;i<3;i++)if(v['su'+i])o.subtitles.push({lang:v['sl'+i]||'ar',url:v['su'+i],label:v['sn'+i]});
     var key=e?e.key:null;
