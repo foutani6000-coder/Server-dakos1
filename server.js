@@ -536,6 +536,7 @@ function episodePublic(e) {
     subtitles: (e.subtitles || []).map((x) => ({ lang: x.lang, url: x.url, label: x.label || '' })),
     player_url: e.player_url || '',
     doodstream_url: e.doodstream_url || '',
+    player_urls: e.player_urls || {},
   };
 }
 
@@ -575,6 +576,21 @@ function normSubtitles(raw) {
   }
   return out;
 }
+/** معرّفات المشغلات الـ22 المسموحة في player_urls (مطابقة لـ PlayerRegistry في التطبيق) */
+const PLAYER_IDS = ['mp4plus', 'anafast', 'streamzo', 'anaplayer', 'vidmoly', 'vdesk', 'vidspeed', 'vidoba', 'cdnplus', 'ok.ru', 'youdbox', 'filemoon', 'mixdrop', 'fembed', 'voe', 'streamwish', 'vidshare', 'vidbm', 'extreamnow', 'ryderjet', 'hgcloud', 'ghbrisk'];
+const PLAYER_LABELS = { mp4plus: 'MP4Plus', anafast: 'AnaFast', streamzo: 'Streamzo', anaplayer: 'AnaPlayer', vidmoly: 'VidMoly', vdesk: 'VDesk', vidspeed: 'VidSpeed', vidoba: 'Vidoba', cdnplus: 'CDNPlus', 'ok.ru': 'OK.ru', youdbox: 'Youdbox', filemoon: 'FileMoon', mixdrop: 'MixDrop', fembed: 'Fembed', voe: 'VOE', streamwish: 'StreamWish', vidshare: 'VidShare', vidbm: 'VidBM', extreamnow: 'ExtreamNow', ryderjet: 'Ryderjet', hgcloud: 'HGCloud', ghbrisk: 'Ghbrisk' };
+/** يطبّع خريطة player_urls: مفاتيح من القائمة المسموحة فقط وقيم http(s) صالحة (safeUrl).
+    غياب الحقل في التحديث الجزئي يُبقي القيمة السابقة (مثل doodstream_url). */
+function normPlayerUrls(raw, prev) {
+  if (raw === undefined) return prev && prev.player_urls ? { ...prev.player_urls } : {};
+  if (!isObj(raw)) return {};
+  const out = {};
+  for (const id of PLAYER_IDS) {
+    const url = safeUrl(raw[id]);
+    if (url) out[id] = url;
+  }
+  return out;
+}
 function normEpisode(b, prev) {
   const number = toInt(b.number ?? b.episode ?? (prev && prev.number), 0);
   const season = toInt(b.season ?? (prev && prev.season), 1) || 1;
@@ -583,6 +599,7 @@ function normEpisode(b, prev) {
   if (player && !safeUrl(player) && !/^<iframe/i.test(player)) throw bad('رابط المشغّل يجب أن يبدأ بـ http:// أو https://');
   const dood = b.doodstream_url !== undefined ? str(b.doodstream_url, 2048) : (prev && prev.doodstream_url) || '';
   if (dood && !/^https?:\/\/[^\s]+$/i.test(dood)) throw bad('رابط DoodStream يجب أن يبدأ بـ http:// أو https://');
+  const playerUrls = normPlayerUrls(b.player_urls, prev);
   const hasSources = b.sources !== undefined || b.qualities !== undefined || b.url !== undefined || b.video_url !== undefined || b.video !== undefined || b.link !== undefined;
   const sources = hasSources
     ? normSources(b.sources ?? b.qualities, b.url || b.video_url || b.video || b.link)
@@ -601,7 +618,7 @@ function normEpisode(b, prev) {
     thumb: th || '',
     date: str(b.date ?? (prev ? prev.date : ''), 40) || dateLabel(now()),
     is_new: b.is_new !== undefined || b.new !== undefined ? bool(b.is_new ?? b.new) : (prev ? !!prev.is_new : true),
-    sources, subtitles, player_url: player, doodstream_url: dood,
+    sources, subtitles, player_url: player, doodstream_url: dood, player_urls: playerUrls,
     added_at: prev && prev.added_at ? prev.added_at : now(),
   };
 }
@@ -2196,23 +2213,25 @@ POST('/admin/series/:id/episodes', 'admin', ({ params, body }) => {
   list.push(e); sortEpisodes(list); syncSeriesFromEpisodes(params.id); save();
   return episodePublic(e);
 });
-/** إضافة عدة حلقات بنمط روابط: {season, from, to, title:'الحلقة {n}', player_pattern, dl_patterns:{'720p':'https://x/{n}.mp4'}, duration} */
+/** إضافة عدة حلقات بنمط روابط: {season, from, to, title:'الحلقة {n}', player_pattern, player_patterns:{mp4plus:'https://x/{n}'}, dl_patterns:{'720p':'https://x/{n}.mp4'}, duration} */
 POST('/admin/series/:id/episodes/bulk', 'admin', ({ params, body }) => {
   needSeries(params.id);
   const season = Math.max(1, toInt(body.season, 1)); const from = toInt(body.from, 1); const to = toInt(body.to, from);
   if (from < 1 || to < from || to - from > 500) throw bad('نطاق الحلقات غير صالح (حتى 500 حلقة)');
   const list = db.episodes[params.id] = db.episodes[params.id] || [];
   const dl = isObj(body.dl_patterns) ? body.dl_patterns : {};
+  const pp = isObj(body.player_patterns) ? body.player_patterns : {};
   let added = 0;
   for (let n = from; n <= to; n++) {
     const fill = (p) => str(p, 2048).replace(/\{n\}/g, String(n));
     const e = normEpisode({
       number: n, season, title: fill(body.title || 'الحلقة {n}'), duration: toInt(body.duration, 0), date: dateLabel(now()),
       player_url: fill(body.player_pattern || body.player_url),
+      player_urls: Object.fromEntries(Object.entries(pp).filter(([, p]) => str(p)).map(([id, p]) => [id, fill(p)])),
       sources: Object.fromEntries(Object.entries(dl).filter(([, p]) => str(p)).map(([q, p]) => [q, fill(p)])),
     }, null);
     const i = list.findIndex((x) => x.season === season && x.number === n);
-    if (i >= 0) { e.doodstream_url = list[i].doodstream_url || ''; list.splice(i, 1); }
+    if (i >= 0) { e.doodstream_url = list[i].doodstream_url || ''; e.player_urls = { ...(list[i].player_urls || {}), ...e.player_urls }; list.splice(i, 1); }
     list.push(e); added++;
   }
   sortEpisodes(list); syncSeriesFromEpisodes(params.id); save();
@@ -2899,14 +2918,16 @@ function epForm(s,e,done){
   var fields=[{k:'thumb',label:'صورة الحلقة (اختياري)',type:'image'},{k:'season',label:'الموسم',type:'number'},{k:'number',label:'رقم الحلقة',type:'number'},
     {k:'title',label:'عنوان الحلقة'},{k:'description',label:'وصف الحلقة',type:'textarea'},{k:'duration',label:'المدة (دقائق)',type:'number'},{k:'date',label:'تاريخ العرض'},
     {k:'is_new',label:'حلقة جديدة',type:'check'},{k:'player_url',label:'رابط المشغّل الخاص',dir:'ltr',ph:'https://...'},{k:'doodstream_url',label:'رابط DoodStream (السيرفر الثاني)',dir:'ltr',ph:'https://...'}];
+  PLAYER_IDS.forEach(function(id){fields.push({k:'pu_'+id,label:PLAYER_LABELS[id]+' ('+id+')',dir:'ltr',ph:'https://...'})});
   QS.forEach(function(q){fields.push({k:'dl_'+q,label:'رابط تنزيل '+q,dir:'ltr',ph:'https://...'})});
   for(var i=0;i<3;i++){fields.push({k:'sl'+i,label:'ترجمة '+(i+1)+' — رمز اللغة (ar/en/tr…)',dir:'ltr'},{k:'su'+i,label:'رابط ملف الترجمة (.srt/.vtt)',dir:'ltr'},{k:'sn'+i,label:'اسم العرض (اختياري)'})}
   var vals=Object.assign({season:1,number:1,is_new:true},e||{});
-  if(e){e.sources.forEach(function(x){vals['dl_'+x.quality]=x.url});e.subtitles.forEach(function(t,i){if(i<3){vals['sl'+i]=t.lang;vals['su'+i]=t.url;vals['sn'+i]=t.label}})}
+  if(e){e.sources.forEach(function(x){vals['dl_'+x.quality]=x.url});e.subtitles.forEach(function(t,i){if(i<3){vals['sl'+i]=t.lang;vals['su'+i]=t.url;vals['sn'+i]=t.label}});if(e.player_urls)Object.keys(e.player_urls).forEach(function(id){vals['pu_'+id]=e.player_urls[id]})}
   else vals.number=1;
   var mm=modal(e?'تعديل الحلقة':'حلقة جديدة',form(fields,vals,'حفظ الحلقة',function(v){
-    var o={thumb:v.thumb,season:v.season,number:v.number,title:v.title,description:v.description,duration:v.duration,date:v.date,is_new:v.is_new,player_url:v.player_url,doodstream_url:v.doodstream_url,sources:[],subtitles:[]};
+    var o={thumb:v.thumb,season:v.season,number:v.number,title:v.title,description:v.description,duration:v.duration,date:v.date,is_new:v.is_new,player_url:v.player_url,doodstream_url:v.doodstream_url,player_urls:{},sources:[],subtitles:[]};
     QS.forEach(function(q){if(v['dl_'+q])o.sources.push({quality:q,url:v['dl_'+q]})});
+    PLAYER_IDS.forEach(function(id){if(v['pu_'+id])o.player_urls[id]=v['pu_'+id]});
     for(var i=0;i<3;i++)if(v['su'+i])o.subtitles.push({lang:v['sl'+i]||'ar',url:v['su'+i],label:v['sn'+i]});
     var key=e?e.key:null;
     return guard(api(e?'PUT':'POST','/admin/series/'+s.id+'/episodes'+(e?'/'+key:''),o),'تم حفظ الحلقة').then(function(){mm.close();done()});
@@ -2916,9 +2937,11 @@ function bulkForm(s,done){
   var fields=[{k:'season',label:'الموسم',type:'number'},{k:'from',label:'من',type:'number'},{k:'to',label:'إلى',type:'number'},
     {k:'title',label:'عنوان الحلقة ({n} = الرقم)'},{k:'player_pattern',label:'نمط رابط المشغّل الخاص',dir:'ltr',ph:'https://player.com/ep{n}'},
     {k:'p144',label:'نمط رابط 144p',dir:'ltr'},{k:'p320',label:'نمط رابط 320p',dir:'ltr'},{k:'p720',label:'نمط رابط 720p',dir:'ltr'},{k:'p1080',label:'نمط رابط 1080p',dir:'ltr'},{k:'duration',label:'المدة (د)',type:'number'}];
+  PLAYER_IDS.forEach(function(id){fields.push({k:'pp_'+id,label:'نمط رابط '+PLAYER_LABELS[id]+' ('+id+')',dir:'ltr',ph:'https://.../{n}'})});
   var mm=modal('إضافة عدة حلقات',form(fields,{season:1,from:1,to:10,title:'الحلقة {n}'},'إضافة',function(v){
     var dl={};['144','320','720','1080'].forEach(function(q){if(v['p'+q])dl[q+'p']=v['p'+q]});
-    return guard(api('POST','/admin/series/'+s.id+'/episodes/bulk',{season:v.season,from:v.from,to:v.to,title:v.title,player_pattern:v.player_pattern,dl_patterns:dl,duration:v.duration})).then(function(r){toast('تمت إضافة '+r.added+' حلقة');mm.close();done()});
+    var pp={};PLAYER_IDS.forEach(function(id){if(v['pp_'+id])pp[id]=v['pp_'+id]});
+    return guard(api('POST','/admin/series/'+s.id+'/episodes/bulk',{season:v.season,from:v.from,to:v.to,title:v.title,player_pattern:v.player_pattern,player_patterns:pp,dl_patterns:dl,duration:v.duration})).then(function(r){toast('تمت إضافة '+r.added+' حلقة');mm.close();done()});
   }));
 }
 
