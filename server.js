@@ -19,25 +19,21 @@
    COUNT_VIEWS=1       (زيادة مشاهدات المسلسل عند فتح حلقاته؛ 0 لإيقافه)
    MAX_UPLOAD_MB=8     CORS_ORIGIN=*     ALLOW_REGISTER=1
 
- قاعدة البيانات (Neon Postgres — اختيارية لكنها لازمة على Vercel وRailway بدون Volume):
+ قاعدة البيانات (Neon Postgres — اختيارية لكنها لازمة على Vercel بدون Volume):
    DATABASE_URL=postgresql://USER:PASS@ep-xxxx-pooler.REGION.aws.neon.tech/neondb?sslmode=require
         (من لوحة Neon: Connect ← انسخ Connection string ← الـ Pooled connection). بدون هذا المتغيّر تُحفظ البيانات في DATA_DIR/data.json.
         يُنشئ الخادم جدولَين تلقائياً (sedhok_kv و sedhok_files) ويتصل عبر Neon HTTP، فلا يحتاج أي حزمة npm.
         إن وُجد data.json محلي والقاعدة فارغة يُستورد تلقائياً أول تشغيل.
 
- النشر على Railway:   New Project ← Deploy from GitHub (أو Railway CLI: railway up) ← Variables: DATABASE_URL, ADMIN_PASS, (اختياري API_KEY)
-        الأمر: node server.js (موجود في package.json و railway.json). المنفذ PORT يضبطه Railway، والمسار /health للفحص.
-        الرابط العام يُلتقط تلقائياً من RAILWAY_PUBLIC_DOMAIN (أو اضبط PUBLIC_URL).
-
  النشر على Vercel:    vercel --prod  (يستعمل vercel.json: server.js كدالة Serverless تستقبل كل المسارات) ← Environment Variables: DATABASE_URL, ADMIN_PASS
-        ملاحظات: حدّ حجم الطلب في Vercel هو 4.5MB (رفع الصور ≤ 4MB). Railway أنسب للحمل الكبير لأنه يعمل كعملية واحدة دائمة.
+        ملاحظات: حدّ حجم الطلب في Vercel هو 4.5MB (رفع الصور ≤ 4MB).
         على Vercel يُعاد تحميل البيانات من Neon عند تغيّر نسختها، ويُنتظر حفظ كل تعديل قبل إرسال الردّ.
 
- توزيع المهام بين Railway وVercel (اختياري، يُفعَّل بضبط PEER_URL):
-   SERVER_ROLE=light|heavy|both   (يُكتشف تلقائياً: Vercel = heavy، Railway = light؛ both = بلا توزيع)
-   PEER_URL=https://رابط-السيرفر-الآخر   (على Railway ضع رابط Vercel، وعلى Vercel ضع رابط Railway)
-        - السيرفر الخفيف (Railway) يحوّل المهام الثقيلة (رفع الصور، /search، /catalog، /genres، /home، /library/sync،
-          /series/:id/episodes، وكل مسارات /admin) إلى السيرفر الثقيل (Vercel)، ويعالج الباقي بنفسه.
+ توزيع المهام بين سيرفرين (اختياري، يُفعَّل بضبط PEER_URL):
+   SERVER_ROLE=light|heavy|both   (يُكتشف تلقائياً: Vercel = heavy؛ both = بلا توزيع)
+   PEER_URL=https://رابط-السيرفر-الآخر
+        - السيرفر الخفيف يحوّل المهام الثقيلة (رفع الصور، /search، /catalog، /genres، /home، /library/sync،
+          /series/:id/episodes، وكل مسارات /admin) إلى السيرفر الثقيل، ويعالج الباقي بنفسه.
         - إن تعطّل الثقيل (انقطاع/مهلة/5xx) يُعلَّم متعطّلاً 45 ثانية ويتولى الخفيف مهامه فوراً، ثم يُجرَّب من جديد فإذا عاد رجعت إليه المهام.
         - السيرفر الثقيل يعالج كل ما يصله بنفسه (فيتولى المهام الخفيفة إن تعطّل الخفيف، لأن التطبيق يحوّلها إليه).
         - طلبات الكتابة لا تُعاد محلياً إلا عند فشل الاتصال كلياً بالسيرفر الآخر، منعاً للتنفيذ المزدوج.
@@ -80,11 +76,10 @@ const HOST = ENV.HOST || '0.0.0.0';
 const DATABASE_URL = ENV.DATABASE_URL || ENV.POSTGRES_URL || ENV.NEON_DATABASE_URL || '';
 const PG = !!DATABASE_URL; // true = كل البيانات والصور في Neon Postgres
 const SERVERLESS = !!(ENV.VERCEL || ENV.AWS_LAMBDA_FUNCTION_NAME || ENV.SERVERLESS === '1');
-const DATA_DIR = path.resolve(ENV.DATA_DIR || ENV.RAILWAY_VOLUME_MOUNT_PATH || (SERVERLESS ? path.join(require('os').tmpdir(), 'sedhok-data') : path.join(__dirname, 'data')));
+const DATA_DIR = path.resolve(ENV.DATA_DIR || (SERVERLESS ? path.join(require('os').tmpdir(), 'sedhok-data') : path.join(__dirname, 'data')));
 const UPLOAD_DIR = path.join(DATA_DIR, 'uploads');
 const DB_FILE = path.join(DATA_DIR, 'data.json');
 const PUBLIC_URL = (ENV.PUBLIC_URL
-  || (ENV.RAILWAY_PUBLIC_DOMAIN ? 'https://' + ENV.RAILWAY_PUBLIC_DOMAIN : '')
   || (ENV.VERCEL_PROJECT_PRODUCTION_URL ? 'https://' + ENV.VERCEL_PROJECT_PRODUCTION_URL : '')).replace(/\/+$/, '');
 const API_KEY = ENV.API_KEY || '';
 // معرّف Web الذي يضعه التطبيق في serverClientId (Sedhook Web). يُقبل دائماً كجمهور (aud) لرمز Google،
@@ -102,12 +97,11 @@ const TOKEN_TTL_USER = 10 * 365 * 24 * 3600 * 1000; // ~10 سنوات: لا تن
 const TOKEN_TTL_ADMIN = 12 * 3600 * 1000; // 12 ساعة
 const NEW_EPISODE_DAYS = 14; // نافذة إشعارات «حلقة جديدة»
 
-// ───────── توزيع المهام بين سيرفرين (Railway خفيف + Vercel ثقيل) ─────────
+// ───────── توزيع المهام بين سيرفرين (خفيف + ثقيل) ─────────
 const SERVER_ROLE = (() => {
   const r = String(ENV.SERVER_ROLE || '').toLowerCase();
   if (['light', 'heavy', 'both'].includes(r)) return r;
   if (ENV.VERCEL) return 'heavy';
-  if (ENV.RAILWAY_ENVIRONMENT || ENV.RAILWAY_PUBLIC_DOMAIN || ENV.RAILWAY_PROJECT_ID) return 'light';
   return 'both';
 })();
 const PEER_URL = (ENV.PEER_URL || '').trim().replace(/\/+$/, '');
@@ -140,7 +134,7 @@ function strList(v) {
   return [];
 }
 
-/** قائمة سيرفرات التطبيق الاحتياطية (railway / vercel ...): https فقط، بلا تكرار، حتى 10 */
+/** قائمة سيرفرات التطبيق الاحتياطية (vercel ...): https فقط، بلا تكرار، حتى 10 */
 function cleanServers(v) {
   if (!Array.isArray(v)) return null;
   const seen = new Set(); const out = [];
@@ -3063,7 +3057,7 @@ VIEWS.settings=function(m){
   m.appendChild(h('div',{cls:'card'},h('h2',{},'القوائم'),form([{k:'types',label:'الأنواع (سطر لكل عنصر)',type:'textarea'},{k:'genres',label:'التصنيفات',type:'textarea'},{k:'countries',label:'البلدان',type:'textarea'},{k:'adblock',label:'تفعيل مانع الإعلانات',type:'check'}],st,'حفظ',function(v){
     return guard(api('PUT','/admin/settings',{types:lines(v.types),genres:lines(v.genres),countries:lines(v.countries),adblock:v.adblock}),'تم الحفظ');
   })));
-  m.appendChild(h('div',{cls:'card'},h('h2',{},'سيرفرات التطبيق (railway / vercel ...)'),form([{k:'servers',label:'سطر لكل سيرفر بالشكل: الاسم | الرابط  — ضع # في أول السطر لإيقافه. الأول في القائمة أولاً بعد السيرفر الأساسي.',type:'textarea',dir:'ltr'}],{servers:(st.servers||[]).map(function(x){return (x.on===false?'# ':'')+(x.label?x.label+' | ':'')+x.url}).join('\n')},'حفظ',function(v){
+  m.appendChild(h('div',{cls:'card'},h('h2',{},'سيرفرات التطبيق (vercel ...)'),form([{k:'servers',label:'سطر لكل سيرفر بالشكل: الاسم | الرابط  — ضع # في أول السطر لإيقافه. الأول في القائمة أولاً بعد السيرفر الأساسي.',type:'textarea',dir:'ltr'}],{servers:(st.servers||[]).map(function(x){return (x.on===false?'# ':'')+(x.label?x.label+' | ':'')+x.url}).join('\n')},'حفظ',function(v){
     var list=String(v.servers||'').split('\n').map(function(x){return x.trim()}).filter(Boolean).map(function(x){
       var on=x.charAt(0)!=='#';if(!on)x=x.replace(/^#+\s*/,'');
       var i=x.lastIndexOf('|');return i<0?{url:x.trim(),label:'',on:on}:{label:x.slice(0,i).trim(),url:x.slice(i+1).trim(),on:on};
@@ -3225,7 +3219,7 @@ function banner() {
   console.log('');
 }
 
-// ───────── التشغيل: خادم دائم (Railway/Termux/VPS) أو دالة Serverless (Vercel) ─────────
+// ───────── التشغيل: خادم دائم (Termux/VPS) أو دالة Serverless (Vercel) ─────────
 let bootP = null;
 const boot = () => bootP || (bootP = loadDb().catch((e) => { bootP = null; throw e; }));
 
