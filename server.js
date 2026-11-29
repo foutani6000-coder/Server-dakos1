@@ -521,7 +521,7 @@ function seriesPublic(s) {
     id: s.id, title: s.title, cover: absUrl(s.cover) || null, type: s.type, status: s.status,
     episodes: eps && eps.length ? eps.length : s.episodes || 0, rating: effectiveRating(s),
     rating_count: db.ratings[s.id] ? Object.keys(db.ratings[s.id]).length : 0, views: s.views || 0,
-    genres: s.genres || [], synopsis: s.synopsis || '', is_new: !!s.is_new, year: s.year, seasons: s.seasons || 1,
+    genres: s.genres || [], synopsis: s.synopsis || '', is_new: !!s.is_new, notify: s.notify !== false, year: s.year, seasons: s.seasons || 1,
     country: s.country || '', qualities: s.qualities || [], cast: s.cast || [],
   };
 }
@@ -661,7 +661,7 @@ function normSeries(b, prev) {
     title, cover, type: str(pick('type', db.settings.types[0] || 'مسلسل عربي'), 60), status: str(pick('status', 'مستمر'), 30),
     episodes: Math.max(0, toInt(pick('episodes', 0), 0)), seasons: Math.max(1, toInt(pick('seasons', 1), 1)),
     rating: clamp(toNum(pick('rating', 0), 0), 0, 10), views: Math.max(0, toInt(pick('views', 0), 0)),
-    genres: strList(pick('genres', [])), synopsis: str(pick('synopsis', ''), 5000), is_new: bool(pick('is_new', false)),
+    genres: strList(pick('genres', [])), synopsis: str(pick('synopsis', ''), 5000), is_new: bool(pick('is_new', false)), notify: bool(pick('notify', true)),
     year: toInt(pick('year', new Date().getFullYear()), new Date().getFullYear()), country: str(pick('country', ''), 60),
     qualities: q, cast: strList(pick('cast', [])), created_at: p.created_at || now(),
   };
@@ -701,7 +701,7 @@ function seedDemo() {
   db.series = []; db.episodes = {};
   for (const r of DEMO_SERIES) {
     const [id, title, type, country, year, episodes, seasons, views, rating, qualities, genres, isNew, synopsis] = r;
-    db.series.push({ id, title, cover: '', type, status: 'مستمر', episodes, seasons, rating, views, genres, synopsis, is_new: !!isNew, year, country, qualities, cast: [], created_at: t });
+    db.series.push({ id, title, cover: '', type, status: 'مستمر', episodes, seasons, rating, views, genres, synopsis, is_new: !!isNew, notify: true, year, country, qualities, cast: [], created_at: t });
     const perSeason = Math.ceil(episodes / seasons); const list = []; let g = 0;
     for (let sn = 1; sn <= seasons; sn++) {
       for (let n = 1; n <= perSeason && g < episodes; n++) {
@@ -1344,7 +1344,7 @@ GET('/notifications', 'optional', ({ q, user }) => {
 
   // 1) حلقات جديدة: لكل المسلسلات الظاهرة (آخر 3 حلقات لكل مسلسل حتى لا تغرق القائمة عند الإضافة الجماعية)
   for (const s of db.series) {
-    if (isHidden(s.id)) continue;
+    if (isHidden(s.id) || s.notify === false) continue;
     const fresh = (db.episodes[s.id] || []).filter((e) => e.added_at && e.added_at >= since)
       .sort((a, b) => b.added_at - a.added_at).slice(0, 3);
     for (const e of fresh) {
@@ -1360,7 +1360,7 @@ GET('/notifications', 'optional', ({ q, user }) => {
 
   // 2) مسلسلات/أعمال جديدة نُشرت حديثاً
   for (const s of db.series.slice().sort((a, b) => (b.created_at || 0) - (a.created_at || 0)).slice(0, 10)) {
-    if (isHidden(s.id) || !s.created_at || s.created_at < since) continue;
+    if (isHidden(s.id) || s.notify === false || !s.created_at || s.created_at < since) continue;
     out.push({
       id: 'sr_' + s.id, kind: 'series', title: 'عمل جديد · ' + s.title,
       body: s.synopsis ? String(s.synopsis).slice(0, 140) : 'أُضيف عمل جديد إلى الموقع، تفضّل بمشاهدته الآن',
@@ -3174,8 +3174,8 @@ function seriesForm(s){
     {k:'country',label:'البلد'},{k:'year',label:'سنة العرض',type:'number'},{k:'rating',label:'التقييم (0-10)',type:'number'},{k:'views',label:'عدد المشاهدات',type:'number'},
     {k:'synopsis',label:'القصة',type:'textarea'},{k:'cast',label:'طاقم التمثيل (افصل بفاصلة)',type:'textarea'},
     {k:'genres',label:'التصنيفات',type:'multi',opts:st.genres},{k:'qualities',label:'الجودات المتاحة',type:'multi',opts:st.qualities},
-    {k:'is_new',label:'عمل جديد',type:'check'},{k:'featured',label:'مميّز في الهيرو',type:'check'},{k:'hidden',label:'مخفي عن المستخدمين',type:'check'}];
-  var vals=Object.assign({status:'مستمر',type:st.types[0],year:new Date().getFullYear(),is_new:false},s);
+    {k:'is_new',label:'عمل جديد',type:'check'},{k:'notify',label:'إرسال إشعارات عن هذا المسلسل',type:'check'},{k:'featured',label:'مميّز في الهيرو',type:'check'},{k:'hidden',label:'مخفي عن المستخدمين',type:'check'}];
+  var vals=Object.assign({status:'مستمر',type:st.types[0],year:new Date().getFullYear(),is_new:false,notify:true},s);
   var mm=modal(s.id?'تعديل العمل':'إضافة عمل',form(fields,vals,'حفظ',function(v){
     v.cast=lines(v.cast);
     return guard(api(s.id?'PUT':'POST',s.id?'/admin/series/'+s.id:'/admin/series',v),'تم الحفظ').then(function(r){mm.close();if(!s.id)episodesView(r);else S.reloadSeries&&S.reloadSeries()});
