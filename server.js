@@ -56,7 +56,8 @@
   [8]  المحادثات:     GET|POST /chats   GET|POST /chats/:id/messages
   [9]  المجموعات:     /groups ... (إنشاء/انضمام/أدوار/رسائل)
   [11] التواصل:       POST /auth/facebook   GET|POST /users/me/{privacy,about}   /friends/*   /users/:id/{friends,followers,following,follow,unfollow}
-                      POST /posts/:id/{edit,delete}  /posts|series/.../comments/:cid/{react,edit,delete}   POST /activity/{heartbeat,events}  /watch/progress
+                      POST /posts/:id/{edit,delete}  /posts|series/.../comments/:cid/{react,edit,delete}   POST /activity/{heartbeat,events,download}  /watch/progress
+  [12] الإبلاغ:       POST /posts/:id/report  /users/:id/report   +  GET /admin/reports[/:id]  POST /admin/reports/:id/{resolve,dismiss}  DELETE /admin/reports/:id
   [10] الأدمن:        POST /admin/login  +  /admin/* (أعمال، حلقات، رئيسية، أخبار، منشورات،
                       تعليقات، أعضاء، إشعارات، مجموعات، إعدادات، نسخ احتياطي، رفع صور)  +  GET /admin (اللوحة)
 */
@@ -234,11 +235,12 @@ function emptyDb() {
     admin: { user: ENV.ADMIN_USER || 'admin', pass: hashPassword(ENV.ADMIN_PASS || 'admin123'), default_pass: !ENV.ADMIN_PASS },
     settings: {
       types: DEFAULT_TYPES.slice(), genres: DEFAULT_GENRES.slice(), countries: DEFAULT_COUNTRIES.slice(),
-      adblock: true, announcement: { on: false, text: '' }, sections: {}, featured: [], hidden: [], servers: [], social: { facebook: '', telegram: '' },
+      adblock: true, announcement: { on: false, text: '' }, sections: {}, featured: [], hidden: [], servers: [], social: { facebook: '', telegram: '' }, share: { image: '', link: '', text: '' },
     },
     series: [], episodes: {}, news: [], posts: [], comments: [], users: [], ratings: {}, libraries: {},
     broadcasts: [], chats: [], groups: [], resets: {},
-    friendships: [], friend_requests: [], follows: [], watch: {}, activity: { seen: {}, events: [] },
+    friendships: [], friend_requests: [], follows: [], watch: {}, activity: { seen: {}, events: [], downloads: [] },
+    reports: [],
   };
 }
 
@@ -327,11 +329,12 @@ async function fileNames() {
 // ───────── تحميل وحفظ البيانات ─────────
 function normalizeDb(fresh) {
   db.settings = Object.assign(emptyDb().settings, db.settings || {});
-  for (const k of ['series', 'news', 'posts', 'comments', 'users', 'broadcasts', 'chats', 'groups', 'friendships', 'friend_requests', 'follows']) if (!Array.isArray(db[k])) db[k] = [];
+  for (const k of ['series', 'news', 'posts', 'comments', 'users', 'broadcasts', 'chats', 'groups', 'friendships', 'friend_requests', 'follows', 'reports']) if (!Array.isArray(db[k])) db[k] = [];
   for (const k of ['episodes', 'ratings', 'libraries', 'resets', 'watch']) if (!isObj(db[k])) db[k] = {};
   if (!isObj(db.activity)) db.activity = {};
   if (!isObj(db.activity.seen)) db.activity.seen = {};
   if (!Array.isArray(db.activity.events)) db.activity.events = [];
+  if (!Array.isArray(db.activity.downloads)) db.activity.downloads = [];
   if (!db.secret) db.secret = crypto.randomBytes(32).toString('hex');
   if (fresh && ENV.SEED_DEMO === '1') seedDemo();
   ensureTeamUser();
@@ -572,8 +575,8 @@ function normSubtitles(raw) {
   return out;
 }
 /** معرّفات المشغلات الـ22 المسموحة في player_urls (مطابقة لـ PlayerRegistry في التطبيق) */
-const PLAYER_IDS = ['mp4plus', 'anafast', 'streamzo', 'anaplayer', 'vidmoly', 'vdesk', 'vidspeed', 'vidoba', 'cdnplus', 'ok.ru', 'youdbox', 'filemoon', 'mixdrop', 'fembed', 'voe', 'streamwish', 'vidshare', 'vidbm', 'extreamnow', 'ryderjet', 'hgcloud', 'ghbrisk'];
-const PLAYER_LABELS = { mp4plus: 'MP4Plus', anafast: 'AnaFast', streamzo: 'Streamzo', anaplayer: 'AnaPlayer', vidmoly: 'VidMoly', vdesk: 'VDesk', vidspeed: 'VidSpeed', vidoba: 'Vidoba', cdnplus: 'CDNPlus', 'ok.ru': 'OK.ru', youdbox: 'Youdbox', filemoon: 'FileMoon', mixdrop: 'MixDrop', fembed: 'Fembed', voe: 'VOE', streamwish: 'StreamWish', vidshare: 'VidShare', vidbm: 'VidBM', extreamnow: 'ExtreamNow', ryderjet: 'Ryderjet', hgcloud: 'HGCloud', ghbrisk: 'Ghbrisk' };
+const PLAYER_IDS = ['mp4plus', 'anafast', 'streamzo', 'anaplayer', 'vidmoly', 'arabhd', 'estream', 'vdesk', 'vidspeed', 'vidoba', 'cdnplus', 'ok.ru', 'youdbox', 'filemoon', 'mixdrop', 'fembed', 'voe', 'streamwish', 'vidshare', 'vidbm', 'extreamnow', 'ryderjet', 'hgcloud', 'ghbrisk'];
+const PLAYER_LABELS = { mp4plus: 'MP4Plus', anafast: 'AnaFast', streamzo: 'Streamzo', anaplayer: 'AnaPlayer', vidmoly: 'VidMoly', arabhd: 'Arab HD', estream: 'estream', vdesk: 'VDesk', vidspeed: 'VidSpeed', vidoba: 'Vidoba', cdnplus: 'CDNPlus', 'ok.ru': 'OK.ru', youdbox: 'Youdbox', filemoon: 'FileMoon', mixdrop: 'MixDrop', fembed: 'Fembed', voe: 'VOE', streamwish: 'StreamWish', vidshare: 'VidShare', vidbm: 'VidBM', extreamnow: 'ExtreamNow', ryderjet: 'Ryderjet', hgcloud: 'HGCloud', ghbrisk: 'Ghbrisk' };
 /** يطبّع خريطة player_urls: مفاتيح من القائمة المسموحة فقط وقيم http(s) صالحة (safeUrl).
     غياب الحقل في التحديث الجزئي يُبقي القيمة السابقة (مثل doodstream_url). */
 function normPlayerUrls(raw, prev) {
@@ -739,6 +742,7 @@ function seedDemo() {
     { id: 'p3b', author_id: 'u_saif', tag: 'ترشيح', body: 'أفضل مسلسلات الغموض التي شاهدتموها هذا العام؟ أبحث عن قصة بحبكة محكمة.', images: [], poll: null, reactions: {}, base_reactions: { like: 11, wow: 6 }, at: t - 27 * 3600000 },
   ];
   db.comments = []; db.ratings = {}; db.broadcasts = []; db.settings.featured = []; db.settings.hidden = [];
+  db.reports = (db.reports || []).filter((r) => r.type !== 'post');
 }
 
 // ════════════════════════════════════════════════════════════════════════
@@ -919,12 +923,15 @@ GET('/', 'none', () => ({ name: 'Sedhok API', status: 'ok', admin: '/admin', hea
 GET('/health', 'none', () => ({ ok: true, role: SERVER_ROLE, peer: PEER_URL ? (peerDownUntil > now() ? 'down' : 'up') : 'none', storage: PG ? 'neon' : 'file', runtime: SERVERLESS ? 'serverless' : 'server', time: new Date().toISOString(), series: db.series.length, users: db.users.length }));
 /** إعدادات عامة (التطبيق الحالي يضبطها محلياً؛ متاحة لأي نسخة تريد قراءتها من السيرفر) */
 const socialLinks = () => ({ facebook: str((db.settings.social || {}).facebook, 2048), telegram: str((db.settings.social || {}).telegram, 2048) });
+/** بطاقة «مشاركة التطبيق»: صورة ورابط ونص يضبطها الأدمن */
+const shareInfo = () => { const sh = db.settings.share || {}; return { image: absUrl(safeUrl(sh.image)), link: safeUrl(sh.link), text: str(sh.text, 500) }; };
 GET('/config', 'none', () => ({
   types: db.settings.types, genres: db.settings.genres, countries: db.settings.countries, qualities: QUALITY_OPTIONS,
   statuses: STATUS_OPTIONS, adblock: db.settings.adblock !== false, announcement: db.settings.announcement,
   sections: Object.fromEntries(Object.keys(HOME_SECTIONS).map((k) => [k, db.settings.sections[k] !== false])),
   servers: (db.settings.servers || []).filter((x) => x.on !== false), // سيرفرات التطبيق الاحتياطية المفعّلة
   social: socialLinks(), // روابط «تواصل معنا» (فيسبوك/تليجرام)
+  share: shareInfo(), // صورة ورابط ونص «مشاركة التطبيق»
 }));
 
 // ════════════════════════════════════════════════════════════════════════
@@ -1568,6 +1575,8 @@ function deletePostCascade(id) {
   if (p) for (const img of p.images || []) removeUpload(img);
   db.posts = db.posts.filter((x) => x.id !== id);
   db.comments = db.comments.filter((c) => !(c.scope === 'post' && c.ref === id));
+  // البلاغات المعلّقة على منشور محذوف لم يبقَ ما يُراجَع فيها. المعالَجة تبقى سجلاً للإشراف
+  db.reports = db.reports.filter((r) => !(r.type === 'post' && r.target_id === id && r.status === 'pending'));
 }
 function removeUpload(u) {
   const m = /^\/uploads\/([\w.\-]+)$/.exec(u || '');
@@ -1911,6 +1920,9 @@ function purgeSocial(id) {
   db.follows = db.follows.filter((f) => f.from !== id && f.to !== id);
   delete db.activity.seen[id]; delete db.watch[id];
   db.activity.events = db.activity.events.filter((e) => e.user_id !== id);
+  db.activity.downloads = (db.activity.downloads || []).filter((d) => d.user_id !== id);
+  // بلاغات العضو المحذوف: ما أرسله، وما قُدّم عليه أو على منشوراته
+  db.reports = db.reports.filter((r) => r.reporter_id !== id && r.target_owner_id !== id && !(r.type === 'user' && r.target_id === id));
   for (const p of db.posts) if (p.reactions) delete p.reactions[id];
   for (const c of db.comments) { if (c.reacts) delete c.reacts[id]; c.likes = (c.likes || []).filter((x) => x !== id); }
 }
@@ -2125,6 +2137,24 @@ POST('/watch/progress', 'user', ({ user, body }) => {
   lazySave();
   return { ok: true };
 });
+/** POST /activity/download {series_id, episode_key} — حلقة اكتمل تحميلها على جهاز العضو */
+POST('/activity/download', 'user', ({ user, body }) => {
+  throttle('dl' + user.id, 60, 60000);
+  const sid = str(body.series_id, 60);
+  const key = toInt(body.episode_key, 0);
+  if (!sid || key <= 0) throw bad('series_id و episode_key مطلوبان');
+  const list = db.activity.downloads;
+  const t = now();
+  const last = list.length ? list[list.length - 1] : null;
+  // نفس الحلقة من نفس العضو خلال دقيقة = إعادة إرسال، لا تُسجَّل مرتين
+  if (!(last && last.user_id === user.id && last.series_id === sid && last.episode_key === key && t - last.at < 60000)) {
+    list.push({ user_id: user.id, series_id: sid, episode_key: key, at: t });
+    if (list.length > 20000) list.splice(0, list.length - 20000);
+  }
+  const s = db.activity.seen[user.id]; if (s) s.last_seen = t; // التحميل يعني أنه نشط الآن
+  lazySave();
+  return { ok: true };
+});
 
 // ════════════════════════════════════════════════════════════════════════
 //  [10] الأدمن: /admin/*  (يقابل كل شاشات لوحة الأدمن في التطبيق)
@@ -2138,12 +2168,29 @@ POST('/admin/login', 'none', ({ body, ip }) => {
 });
 
 // ───────── لوحة التحكم (الإحصاءات) ─────────
+/** أعداد المستخدمين للوحة التطبيق: total_users · online_now · active_24h (آخر 24 ساعة) + last_seen لكل عضو (ms) + server_now */
+function userActivityStats() {
+  const t = now();
+  let total = 0; let online = 0; let day = 0; const last_seen = {};
+  for (const u of db.users) {
+    if (u.deleted) continue;
+    const sn = db.activity.seen[u.id]; const ls = sn ? sn.last_seen : 0;
+    last_seen[u.id] = ls;
+    if (u.system) continue; // حساب الفريق ليس شخصاً
+    total++;
+    if (ls && t - ls < ONLINE_MS) online++;
+    if (ls && t - ls <= 86400000) day++;
+  }
+  return { total_users: total, online_now: online, active_24h: day, last_seen, server_now: t };
+}
 GET('/admin/stats', 'admin', async () => {
   let eps = 0; for (const l of Object.values(db.episodes)) eps += l.length;
   return {
     series: db.series.length, episodes: eps, users: db.users.filter((u) => !u.system).length, posts: db.posts.length, comments: db.comments.length,
     news: db.news.length, groups: db.groups.length, broadcasts: db.broadcasts.length, banned: db.users.filter((u) => u.banned).length,
     uploads: (await fileNames()).length, default_password: !!db.admin.default_pass,
+    reports_pending: db.reports.filter((r) => r.status === 'pending').length,
+    ...userActivityStats(),
   };
 });
 
@@ -2523,6 +2570,21 @@ GET('/admin/users/:id/watch', 'admin', ({ params }) => {
   adminUserOf(params.id);
   return Object.values(db.watch[params.id] || {}).sort((a, b) => b.updated_at - a.updated_at);
 });
+/** GET /admin/users/:id/activity — آخر ظهور، الحلقات التي شاهدها (وموضع التوقف)، والحلقات التي نزّلها */
+GET('/admin/users/:id/activity', 'admin', ({ params }) => {
+  const u = adminUserOf(params.id);
+  const s = seenOf(u.id) || {};
+  const title = (sid) => (seriesById(sid) || {}).title || '';
+  const watched = Object.values(db.watch[u.id] || {}).sort((a, b) => b.updated_at - a.updated_at).slice(0, 500).map((w) => ({
+    series_id: w.series_id, series_title: title(w.series_id), episode_key: w.episode_key,
+    position_ms: w.position_ms, duration_ms: w.duration_ms,
+    finished: w.duration_ms > 0 && w.position_ms >= w.duration_ms * 0.92, at: w.updated_at,
+  }));
+  const downloads = db.activity.downloads.filter((d) => d.user_id === u.id).slice(-300).reverse().map((d) => ({
+    series_id: d.series_id, series_title: title(d.series_id), episode_key: d.episode_key, at: d.at,
+  }));
+  return { last_seen: s.last_seen || 0, online: isOnline(u.id), platform: s.platform || '', watched, downloads };
+});
 GET('/admin/users/:id/events', 'admin', ({ params, q }) => {
   adminUserOf(params.id);
   const type = str(q.type, 20);
@@ -2624,7 +2686,7 @@ POST('/admin/groups/:id/settings', 'admin', ({ params, body }) => {
 });
 
 // ───────── الإعدادات ─────────
-GET('/admin/settings', 'admin', () => ({ types: db.settings.types, genres: db.settings.genres, countries: db.settings.countries, adblock: db.settings.adblock !== false, servers: db.settings.servers || [], social: socialLinks(), qualities: QUALITY_OPTIONS, statuses: STATUS_OPTIONS, username: db.admin.user }));
+GET('/admin/settings', 'admin', () => ({ types: db.settings.types, genres: db.settings.genres, countries: db.settings.countries, adblock: db.settings.adblock !== false, servers: db.settings.servers || [], social: socialLinks(), share: shareInfo(), qualities: QUALITY_OPTIONS, statuses: STATUS_OPTIONS, username: db.admin.user }));
 PUT('/admin/settings', 'admin', ({ body }) => {
   for (const k of ['types', 'genres', 'countries']) if (body[k] !== undefined) db.settings[k] = strList(body[k]).slice(0, 500);
   if (body.adblock !== undefined) db.settings.adblock = bool(body.adblock);
@@ -2633,8 +2695,11 @@ PUT('/admin/settings', 'admin', ({ body }) => {
   if (isObj(body.social)) {
     db.settings.social = { facebook: safeUrl(body.social.facebook), telegram: safeUrl(body.social.telegram) };
   }
+  if (isObj(body.share)) {
+    db.settings.share = { image: safeUrl(body.share.image), link: safeUrl(body.share.link), text: str(body.share.text, 500) };
+  }
   save();
-  return { types: db.settings.types, genres: db.settings.genres, countries: db.settings.countries, adblock: db.settings.adblock, servers: db.settings.servers || [], social: socialLinks() };
+  return { types: db.settings.types, genres: db.settings.genres, countries: db.settings.countries, adblock: db.settings.adblock, servers: db.settings.servers || [], social: socialLinks(), share: shareInfo() };
 });
 /** تغيير اسم المستخدم وكلمة مرور الأدمن */
 POST('/admin/account', 'admin', ({ body }) => {
@@ -2669,6 +2734,7 @@ POST('/admin/clear', 'admin', () => {
   const imgs = [...db.series.map((s) => s.cover), ...db.news.map((n) => n.image), ...db.posts.flatMap((p) => p.images || []), ...Object.values(db.episodes).flat().map((e) => e.thumb)];
   imgs.forEach(removeUpload);
   db.series = []; db.episodes = {}; db.news = []; db.posts = []; db.comments = []; db.ratings = {}; db.broadcasts = [];
+  db.reports = db.reports.filter((r) => r.type !== 'post');
   db.settings.featured = []; db.settings.hidden = []; save();
   return { ok: true };
 });
@@ -2691,6 +2757,149 @@ POST('/admin/upload', 'admin', ({ files }) => {
   if (!f) throw bad('أرفق ملفاً في الحقل file');
   const p = saveImage(f);
   return { path: p, url: absUrl(p) };
+});
+
+// ════════════════════════════════════════════════════════════════════════
+//  [12] الإبلاغ عن المنشورات والحسابات (العقد: docs/REPORTS_API.md)
+// ════════════════════════════════════════════════════════════════════════
+const REPORT_REASONS = {
+  abuse: 'محتوى مسيء/كراهية', spam: 'إزعاج أو إعلانات (سبام)', impersonation: 'انتحال شخصية',
+  inappropriate: 'محتوى غير لائق', misinformation: 'معلومات مضللة', copyright: 'حقوق ملكية', other: 'أخرى',
+};
+const REPORT_STATUSES = ['pending', 'resolved', 'dismissed'];
+const REPORT_TYPES = ['post', 'user'];
+const REPORT_ACTIONS = ['none', 'delete_post', 'ban_user', 'mute_user'];
+const MAX_REPORTS = 5000; // عند تجاوزه تُحذف أقدم البلاغات المغلقة (المعلّقة لا تُحذف)
+const DUPLICATE_REPORT_MSG = 'أبلغت عنه سابقاً وهو قيد المراجعة';
+
+const sameTarget = (a, type, targetId) => a.type === type && a.target_id === targetId;
+
+function addReport(reporter, type, targetId, ownerId, body) {
+  const reason = str(body.reason, 30);
+  if (!Object.prototype.hasOwnProperty.call(REPORT_REASONS, reason)) throw bad('اختر سبب البلاغ');
+  // التكرار يُفحص قبل حدّ المعدل كي لا تستهلك المحاولات المكررة حصة المستخدم
+  if (db.reports.some((r) => r.reporter_id === reporter.id && r.status === 'pending' && sameTarget(r, type, targetId))) throw conflict(DUPLICATE_REPORT_MSG);
+  throttle('rp' + reporter.id, 10, 3600000);
+  db.reports.push({
+    id: uid('rp'), type, target_id: targetId, target_owner_id: ownerId, reporter_id: reporter.id,
+    reason, details: str(body.details, 500), status: 'pending', action: '', created_at: now(), handled_at: 0, handled_note: '',
+  });
+  for (let i = 0; db.reports.length > MAX_REPORTS && i < db.reports.length;) {
+    if (db.reports[i].status !== 'pending') db.reports.splice(i, 1); else i++;
+  }
+  save();
+  return { ok: true };
+}
+POST('/posts/:id/report', 'user', ({ user, params, body }) => {
+  needActive({ user });
+  const p = findPost(params.id, user); // من لا يحق له رؤية المنشور يحصل على 404
+  if (p.author_id === user.id) throw bad('لا يمكنك الإبلاغ عن منشورك');
+  return addReport(user, 'post', p.id, p.author_id, body);
+});
+POST('/users/:id/report', 'user', ({ user, params, body }) => {
+  needActive({ user });
+  const t = userById(str(params.id, 60));
+  if (!t || t.deleted) throw notFound('المستخدم غير موجود');
+  if (t.id === user.id) throw bad('لا يمكنك الإبلاغ عن حسابك');
+  return addReport(user, 'user', t.id, t.id, body);
+});
+
+/** معاينة الهدف للأدمن. full = النص كاملاً (صفحة التفاصيل) */
+function reportPreview(r, full) {
+  const owner = userById(r.target_owner_id);
+  const who = {
+    author_id: r.target_owner_id, author_name: owner ? owner.name : 'مشاهد',
+    author_banned: !!(owner && owner.banned), author_muted: !!(owner && owner.muted),
+    author_system: !!(owner && (owner.system || owner.id === 'u_team')),
+  };
+  if (r.type === 'post') {
+    const p = db.posts.find((x) => x.id === r.target_id);
+    const text = p ? p.body || '' : (r.snapshot || {}).body || '';
+    return {
+      kind: 'post', exists: !!p, ...who, body: full || text.length <= 200 ? text : text.slice(0, 200) + '…',
+      images: p ? (p.images || []).map(absUrl) : [], created_ts: p ? p.at : 0,
+    };
+  }
+  const u = owner && !owner.deleted ? owner : null;
+  return {
+    kind: 'user', exists: !!u, ...who, body: u ? u.bio || '' : '',
+    images: [], avatar_url: u ? absUrl(u.avatar_url || '') : '', badge: u ? effBadge(u) : 'none',
+  };
+}
+function reportAdmin(r, full) {
+  const reporter = userById(r.reporter_id);
+  const { snapshot, ...base } = r;
+  return {
+    ...base, reason_label: REPORT_REASONS[r.reason] || r.reason,
+    reporter_name: reporter ? reporter.name : 'مشاهد',
+    count_on_target: db.reports.filter((x) => x.id !== r.id && sameTarget(x, r.type, r.target_id)).length,
+    preview: reportPreview(r, full),
+  };
+}
+const findReport = (id) => { const r = db.reports.find((x) => x.id === id); if (!r) throw notFound('البلاغ غير موجود'); return r; };
+const needPending = (r) => { if (r.status !== 'pending') throw conflict('عولج هذا البلاغ مسبقاً'); };
+function closeReport(r, status, action, note) {
+  Object.assign(r, { status, action, handled_at: now(), handled_note: note });
+}
+
+GET('/admin/reports', 'admin', ({ q }) => {
+  const status = str(q.status, 20); const type = str(q.type, 20);
+  if (status && !REPORT_STATUSES.includes(status)) throw bad('حالة غير معروفة');
+  if (type && !REPORT_TYPES.includes(type)) throw bad('نوع غير معروف');
+  return db.reports.filter((r) => (!status || r.status === status) && (!type || r.type === type))
+    .reverse().sort((a, b) => b.created_at - a.created_at) // reverse أولاً: عند تساوي الوقت يتقدّم الأحدث إضافة
+    .slice(0, clamp(toInt(q.limit, 100), 1, 500)).map((r) => reportAdmin(r, false));
+});
+GET('/admin/reports/:id', 'admin', ({ params }) => {
+  const r = findReport(params.id);
+  const reporter = userById(r.reporter_id);
+  return {
+    ...reportAdmin(r, true),
+    reporter: { id: r.reporter_id, name: reporter ? reporter.name : 'مشاهد', email: reporter ? reporter.email || '' : '' },
+    related: db.reports.filter((x) => x.id !== r.id && sameTarget(x, r.type, r.target_id)).sort((a, b) => b.created_at - a.created_at)
+      .map((x) => ({ id: x.id, reporter_name: gName(x.reporter_id), reason: x.reason, reason_label: REPORT_REASONS[x.reason] || x.reason, details: x.details, status: x.status, created_at: x.created_at })),
+  };
+});
+/** ينفّذ الإجراء ثم يغلق كل البلاغات المعلّقة على نفس الهدف. كل التحقق يسبق أي تعديل */
+POST('/admin/reports/:id/resolve', 'admin', ({ params, body }) => {
+  const r = findReport(params.id);
+  needPending(r);
+  const action = str(body.action, 20) || 'none';
+  if (!REPORT_ACTIONS.includes(action)) throw bad('إجراء غير معروف');
+  let post = null; let owner = null;
+  if (action === 'delete_post') {
+    if (r.type !== 'post') throw bad('حذف المنشور خاص ببلاغات المنشورات');
+    post = db.posts.find((x) => x.id === r.target_id);
+    if (!post) throw notFound('المنشور لم يعد موجوداً');
+  } else if (action === 'ban_user' || action === 'mute_user') {
+    owner = userById(r.target_owner_id);
+    if (!owner || owner.deleted) throw notFound('العضو غير موجود');
+    if (owner.system || owner.id === 'u_team') throw forbidden(action === 'ban_user' ? 'لا يمكن حظر حساب الفريق' : 'لا يمكن كتم حساب الفريق');
+  }
+  const note = str(body.note, 500);
+  const pending = db.reports.filter((x) => x.status === 'pending' && sameTarget(x, r.type, r.target_id));
+  // الإغلاق قبل الحذف: deletePostCascade يزيل المعلّقة فقط. snapshot يحفظ نص المنشور المحذوف للسجل
+  for (const x of pending) {
+    closeReport(x, 'resolved', action, note);
+    if (post) x.snapshot = { body: str(post.body, 5000) };
+  }
+  if (post) deletePostCascade(post.id);
+  if (action === 'ban_user') owner.banned = true;
+  if (action === 'mute_user') owner.muted = true;
+  save();
+  return { ok: true, action, closed: pending.length, report: reportAdmin(r, true) };
+});
+POST('/admin/reports/:id/dismiss', 'admin', ({ params, body }) => {
+  const r = findReport(params.id);
+  needPending(r);
+  closeReport(r, 'dismissed', '', str(body.note, 500));
+  save();
+  return { ok: true, report: reportAdmin(r, true) };
+});
+DEL('/admin/reports/:id', 'admin', ({ params }) => {
+  findReport(params.id);
+  db.reports = db.reports.filter((x) => x.id !== params.id); save();
+  return { ok: true };
 });
 
 // ════════════════════════════════════════════════════════════════════════
@@ -2835,7 +3044,7 @@ function loadSettings(){return api('GET','/admin/settings').then(function(s){S.s
 function lines(t){return String(t||'').split(/\n|,|،/).map(function(x){return x.trim()}).filter(Boolean)}
 
 /* ───────── الدخول والإطار ───────── */
-var TABS=[['dash','لوحة التحكم'],['series','الأعمال'],['home','الرئيسية'],['news','الأخبار'],['posts','المنشورات'],['comments','التعليقات'],['users','الأعضاء'],['notif','الإشعارات'],['groups','المجموعات'],['settings','الإعدادات']];
+var TABS=[['dash','لوحة التحكم'],['series','الأعمال'],['home','الرئيسية'],['news','الأخبار'],['posts','المنشورات'],['comments','التعليقات'],['reports','البلاغات'],['users','الأعضاء'],['notif','الإشعارات'],['groups','المجموعات'],['settings','الإعدادات']];
 function render(){
   app.textContent='';
   if(!TOKEN){
@@ -2857,7 +3066,7 @@ var VIEWS={
 /* ───────── لوحة التحكم ───────── */
 dash:function(m){
   api('GET','/admin/stats').then(function(s){
-    var names={series:'عمل',episodes:'حلقة',users:'عضو',posts:'منشور',comments:'تعليق',news:'خبر',groups:'مجموعة',broadcasts:'إشعار',banned:'محظور',uploads:'صورة'};
+    var names={series:'عمل',episodes:'حلقة',users:'عضو',posts:'منشور',comments:'تعليق',news:'خبر',groups:'مجموعة',broadcasts:'إشعار',banned:'محظور',uploads:'صورة',reports_pending:'بلاغ معلّق'};
     if(s.default_password)m.appendChild(h('div',{cls:'warn'},'⚠ ما زالت كلمة مرور الأدمن الافتراضية (admin123). غيّرها الآن من «الإعدادات».'));
     m.appendChild(h('div',{cls:'card'},h('h2',{},'لوحة التحكم'),h('div',{cls:'grid'},Object.keys(names).map(function(k){return h('div',{cls:'stat'},h('b',{},s[k]),names[k])}))));
     m.appendChild(h('div',{cls:'card dim'},'رابط التطبيق (API_BASE_URL): ',h('b',{dir:'ltr'},location.origin)));
@@ -2923,8 +3132,8 @@ function episodesView(s){
   }
   load();
 }
-var PLAYER_IDS=['mp4plus','anafast','streamzo','anaplayer','vidmoly','vdesk','vidspeed','vidoba','cdnplus','ok.ru','youdbox','filemoon','mixdrop','fembed','voe','streamwish','vidshare','vidbm','extreamnow','ryderjet','hgcloud','ghbrisk'];
-var PLAYER_LABELS={mp4plus:'MP4Plus',anafast:'AnaFast',streamzo:'Streamzo',anaplayer:'AnaPlayer',vidmoly:'VidMoly',vdesk:'VDesk',vidspeed:'VidSpeed',vidoba:'Vidoba',cdnplus:'CDNPlus','ok.ru':'OK.ru',youdbox:'Youdbox',filemoon:'FileMoon',mixdrop:'MixDrop',fembed:'Fembed',voe:'VOE',streamwish:'StreamWish',vidshare:'VidShare',vidbm:'VidBM',extreamnow:'ExtreamNow',ryderjet:'Ryderjet',hgcloud:'HGCloud',ghbrisk:'Ghbrisk'};
+var PLAYER_IDS=['mp4plus','anafast','streamzo','anaplayer','vidmoly','arabhd','estream','vdesk','vidspeed','vidoba','cdnplus','ok.ru','youdbox','filemoon','mixdrop','fembed','voe','streamwish','vidshare','vidbm','extreamnow','ryderjet','hgcloud','ghbrisk'];
+var PLAYER_LABELS={mp4plus:'MP4Plus',anafast:'AnaFast',streamzo:'Streamzo',anaplayer:'AnaPlayer',vidmoly:'VidMoly',arabhd:'Arab HD',estream:'estream',vdesk:'VDesk',vidspeed:'VidSpeed',vidoba:'Vidoba',cdnplus:'CDNPlus','ok.ru':'OK.ru',youdbox:'Youdbox',filemoon:'FileMoon',mixdrop:'MixDrop',fembed:'Fembed',voe:'VOE',streamwish:'StreamWish',vidshare:'VidShare',vidbm:'VidBM',extreamnow:'ExtreamNow',ryderjet:'Ryderjet',hgcloud:'HGCloud',ghbrisk:'Ghbrisk'};
 function epForm(s,e,done){
   var QS=['144p','320p','720p','1080p'];
   var fields=[{k:'thumb',label:'صورة الحلقة (اختياري)',type:'image'},{k:'season',label:'الموسم',type:'number'},{k:'number',label:'رقم الحلقة',type:'number'},
@@ -3021,6 +3230,69 @@ VIEWS.comments=function(m){
     if(!rows.length)list.appendChild(h('div',{cls:'card dim'},'لا تعليقات.'))})}
   load();
 };
+var R_STATUS=[['pending','معلّقة'],['resolved','تمت معالجتها'],['dismissed','متجاهَلة']];
+var R_ACTIONS={none:'بدون إجراء',delete_post:'حُذف المنشور',ban_user:'حُظر الحساب',mute_user:'كُتم الحساب'};
+function reportPreviewNode(r){
+  var v=r.preview;
+  return h('div',{},h('b',{},(r.type==='post'?'منشور لـ ':'حساب ')+v.author_name),
+    v.author_banned?h('span',{cls:'tag er'},'محظور'):null,v.author_muted?h('span',{cls:'tag'},'مكتوم'):null,
+    v.exists?null:h('span',{cls:'tag er'},r.type==='post'?'المنشور محذوف':'الحساب غير موجود'),
+    h('div',{cls:'dim',style:'white-space:pre-wrap'},v.body||''),
+    h('div',{cls:'row'},(v.images||[]).map(function(src){return h('img',{cls:'th',src:src})})));
+}
+function reportView(id,done){
+  guard(api('GET','/admin/reports/'+encodeURIComponent(id))).then(function(r){
+    var note=h('textarea',{placeholder:'ملاحظة (اختياري)'});
+    var mm;
+    function run(label,path,body,method){
+      confirmAct(label+'؟',function(){
+        if(body)body.note=note.value;
+        guard(api(method||'POST','/admin/reports/'+encodeURIComponent(r.id)+path,body),'تم').then(function(){mm.close();done()});
+      });
+    }
+    var btns=[];
+    if(r.status==='pending'){
+      var v=r.preview;
+      if(r.type==='post'&&v.exists)btns.push(act('حذف المنشور',function(){run('حذف المنشور','/resolve',{action:'delete_post'})},'danger'));
+      if(!v.author_system){
+        btns.push(act('حظر الحساب',function(){run('حظر الحساب','/resolve',{action:'ban_user'})},'danger'));
+        btns.push(act('كتم الحساب',function(){run('كتم الحساب','/resolve',{action:'mute_user'})},'danger'));
+      }
+      btns.push(act('تمت المعالجة بدون إجراء',function(){run('إغلاق البلاغ بدون إجراء','/resolve',{action:'none'})}));
+      btns.push(act('تجاهل البلاغ',function(){run('تجاهل البلاغ','/dismiss',{})}));
+    }
+    btns.push(act('حذف سجل البلاغ',function(){run('حذف سجل البلاغ نهائياً','',null,'DELETE')},'danger'));
+    mm=modal('تفاصيل البلاغ',h('div',{},
+      h('p',{},h('b',{},r.reason_label)),h('p',{style:'white-space:pre-wrap'},r.details||'بلا تفاصيل'),
+      h('p',{cls:'dim'},'المبلِّغ: '+r.reporter.name+(r.reporter.email?' · '+r.reporter.email:'')+' · '+new Date(r.created_at).toLocaleString('ar')),
+      h('div',{cls:'card'},reportPreviewNode(r)),
+      r.related.length?h('div',{},h('h3',{},'بلاغات أخرى على نفس الهدف ('+r.related.length+')'),r.related.map(function(x){return h('div',{cls:'dim'},x.reporter_name+': '+x.reason_label+(x.details?' — '+x.details:''))})):null,
+      r.status!=='pending'?h('p',{},'الإجراء: '+(r.status==='dismissed'?'تجاهل':R_ACTIONS[r.action]||r.action)+(r.handled_note?' — '+r.handled_note:'')):h('div',{},h('label',{},'ملاحظة'),note),
+      h('div',{cls:'row',style:'margin-top:12px'},btns)));
+  });
+}
+VIEWS.reports=function(m){
+  var st=h('select',{},R_STATUS.map(function(o){return h('option',{value:o[0]},o[1])}));
+  var ty=h('select',{},[['','الكل'],['post','منشورات'],['user','حسابات']].map(function(o){return h('option',{value:o[0]},o[1])}));
+  var list=h('div');
+  m.appendChild(h('div',{cls:'card'},h('h2',{},'البلاغات'),st,ty));m.appendChild(list);
+  function load(){
+    api('GET','/admin/reports?limit=500&status='+st.value+'&type='+ty.value).then(function(rows){
+      list.textContent='';
+      if(!rows.length){list.appendChild(h('div',{cls:'card dim'},'لا بلاغات.'));return}
+      rows.forEach(function(r){
+        list.appendChild(h('div',{cls:'card'},
+          h('div',{cls:'row'},h('span',{cls:'tag'},r.type==='post'?'منشور':'حساب'),h('b',{cls:'sp'},r.reason_label),r.count_on_target?h('span',{cls:'tag er'},'+'+r.count_on_target+' بلاغات أخرى على نفس الهدف'):null),
+          r.details?h('p',{style:'white-space:pre-wrap'},r.details):null,
+          h('p',{cls:'dim'},'المبلِّغ: '+r.reporter_name+' · '+new Date(r.created_at).toLocaleString('ar')),
+          reportPreviewNode(r),
+          h('div',{style:'margin-top:8px'},act('فتح ومعالجة',function(){reportView(r.id,load)}))));
+      });
+    }).catch(function(e){toast(e.message,true)});
+  }
+  st.addEventListener('change',load);ty.addEventListener('change',load);
+  load();
+};
 var BADGE_OPTS=[['none','بدون توثيق'],['purple','فريق Sedhok (بنفسجي)'],['blue','حساب موثّق (أزرق)'],['yellow','مترجم معتمد (أصفر)']];
 VIEWS.users=function(m){
   var list=h('div');m.appendChild(h('div',{cls:'card'},h('div',{cls:'row'},h('h2',{cls:'sp'},'الأعضاء'),h('button',{cls:'btn pri',on:{click:function(){userForm(null,load)}}},'+ إضافة عضو')),h('p',{cls:'dim'},'التوثيق يظهر بجانب الاسم في المنشورات والملف الشخصي. العضو المحظور تختفي منشوراته ولا يستطيع الكتابة.')));m.appendChild(list);
@@ -3066,6 +3338,9 @@ VIEWS.settings=function(m){
   })));
   m.appendChild(h('div',{cls:'card'},h('h2',{},'روابط التواصل (تواصل معنا)'),form([{k:'facebook',label:'رابط فيسبوك (اتركه فارغاً لإخفائه)',dir:'ltr'},{k:'telegram',label:'رابط تليجرام',dir:'ltr'}],st.social||{},'حفظ',function(v){
     return guard(api('PUT','/admin/settings',{social:{facebook:String(v.facebook||'').trim(),telegram:String(v.telegram||'').trim()}}),'تم حفظ روابط التواصل').then(function(r){st.social=r.social});
+  })));
+  m.appendChild(h('div',{cls:'card'},h('h2',{},'مشاركة التطبيق'),form([{k:'image',label:'رابط صورة المشاركة (اتركه فارغاً لإخفائها)',dir:'ltr'},{k:'link',label:'رابط تحميل التطبيق',dir:'ltr'},{k:'text',label:'نص المشاركة',type:'textarea'}],st.share||{},'حفظ',function(v){
+    return guard(api('PUT','/admin/settings',{share:{image:String(v.image||'').trim(),link:String(v.link||'').trim(),text:String(v.text||'').trim()}}),'تم حفظ إعدادات المشاركة').then(function(r){st.share=r.share});
   })));
   m.appendChild(h('div',{cls:'card'},h('h2',{},'حساب الأدمن'),form([{k:'username',label:'اسم المستخدم',dir:'ltr'},{k:'password',label:'كلمة المرور الجديدة (6+)',type:'password',dir:'ltr'},{k:'confirm',label:'تأكيد كلمة المرور',type:'password',dir:'ltr'}],{username:st.username},'حفظ',function(v){
     return guard(api('POST','/admin/account',v),'تم تحديث حساب الأدمن').then(function(r){TOKEN=r.token;try{localStorage.setItem('sedhok_admin',TOKEN)}catch(e){}});
