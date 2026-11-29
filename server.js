@@ -2522,7 +2522,70 @@ const broadcastAdmin = (b) => ({ id: b.id, title: b.title, body: b.body, image: 
 GET('/admin/notifications', 'admin', () => db.broadcasts.slice().reverse().map(broadcastAdmin));
 GET('/admin/broadcasts', 'admin', () => db.broadcasts.slice().reverse().map(broadcastAdmin));
 /** ينشر إشعاراً لكل المستخدمين (JSON أو multipart). الصورة اختيارية: ملف image/file أو رابط image. النص اختياري إن وُجد عنوان. */
-function createBroadcast({ body, files }) {
+// ════════════════════════════════════════════════════════════════════════
+//  الإشعارات الفورية (FCM) — بلا أي اعتماد جديد (fetch + crypto المدمجان)
+// ════════════════════════════════════════════════════════════════════════
+// مفتاح حساب الخدمة من FIREBASE_SERVICE_ACCOUNT (JSON نصي كامل، أو base64 منه).
+// إن غاب أو كان غير صالح تُعطَّل الميزة بصمت ويبقى كل شيء كما كان.
+// الرسائل «بيانات فقط» (بلا حقل notification): التطبيق يعرضها محلياً بنفسه في
+// كل الحالات (مفتوح/خلفية/مغلق)، فلا يظهر الإشعار مرتين أبداً.
+let fcmSa = null; let fcmSaTried = false;
+function fcmServiceAccount() {
+  if (fcmSaTried) return fcmSa;
+  fcmSaTried = true;
+  try {
+    let raw = String(ENV.FIREBASE_SERVICE_ACCOUNT || '').trim();
+    if (!raw) return null;
+    if (!raw.startsWith('{')) raw = Buffer.from(raw, 'base64').toString('utf8');
+    const sa = JSON.parse(raw);
+    if (sa && typeof sa.client_email === 'string' && typeof sa.private_key === 'string' && typeof sa.project_id === 'string'
+      && sa.client_email && sa.private_key.indexOf('BEGIN PRIVATE KEY') !== -1 && sa.project_id) {
+      fcmSa = sa;
+    }
+  } catch (e) { console.error('FCM: FIREBASE_SERVICE_ACCOUNT غير صالح:', String(e && e.message || e).slice(0, 200)); }
+  return fcmSa;
+}
+const pushConfigured = () => !!fcmServiceAccount();
+
+let fcmToken = null; let fcmTokenExp = 0;
+async function fcmAccessToken() {
+  const sa = fcmServiceAccount();
+  if (!sa) return null;
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (fcmToken && nowSec < fcmTokenExp - 60) return fcmToken;
+  const headerObj = { alg: 'RS256', typ: 'JWT' };
+  if (sa.private_key_id) headerObj.kid = sa.private_key_id;
+  const header = b64u(JSON.stringify(headerObj));
+  const payload = b64u(JSON.stringify({ iss: sa.client_email, scope: 'https://www.googleapis.com/auth/firebase.messaging', aud: 'https://oauth2.googleapis.com/token', iat: nowSec, exp: nowSec + 3600 }));
+  const unsigned = header + '.' + payload;
+  const sig = crypto.sign('RSA-SHA256', Buffer.from(unsigned), sa.private_key);
+  const jwt = unsigned + '.' + b64u(sig);
+  const body = 'grant_type=' + encodeURIComponent('urn:ietf:params:oauth:grant-type:jwt-bearer') + '&assertion=' + encodeURIComponent(jwt);
+  const r = await fetch('https://oauth2.googleapis.com/token', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body, signal: AbortSignal.timeout(10000) });
+  if (!r.ok) throw new Error('FCM token HTTP ' + r.status);
+  const j = await r.json();
+  if (!j.access_token) throw new Error('FCM token بلا access_token');
+  fcmToken = j.access_token; fcmTokenExp = nowSec + (Number(j.expires_in) || 3600);
+  return fcmToken;
+}
+
+// يرسل إشعاراً لكل الأعضاء (الموضوع all). يعيد true عند نجاح FCM، ويرمي عند الفشل.
+// notificationId هو معرّف الإشعار كما يراه التطبيق ('bc_' + id) لمنع التكرار مع الفحص الدوري.
+async function sendFcmBroadcast({ title, body, seriesId, notificationId }) {
+  const sa = fcmServiceAccount();
+  if (!sa) return false;
+  const token = await fcmAccessToken();
+  const r = await fetch('https://fcm.googleapis.com/v1/projects/' + encodeURIComponent(sa.project_id) + '/messages', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ message: { topic: 'all', data: { title: String(title || ''), body: String(body || ''), series_id: String(seriesId || ''), notification_id: String(notificationId || '') }, android: { priority: 'high' } } }),
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!r.ok) { const t = await r.text().catch(() => ''); throw new Error('FCM HTTP ' + r.status + ' ' + String(t).slice(0, 200)); }
+  return true;
+}
+
+async function createBroadcast({ body, files }) {
   const title = str(body.title, 120); const text = str(body.body, 500);
   if (!title) throw bad('أدخل عنوان الإشعار');
   const sid = str(body.series_id, 60);
@@ -2532,6 +2595,11 @@ function createBroadcast({ body, files }) {
   const headsUp = bool(body.heads_up !== undefined ? body.heads_up : body.headsUp); // إظهاره كإشعار منبثق فوق الهاتف
   const b = { id: uid('b'), title, body: text, image, series_id: sid, heads_up: headsUp, at: now() };
   db.broadcasts.push(b); save();
+  // Push فوري (FCM) بعد الحفظ فقط، وللمنبثقة فقط؛ الفشل لا يفشل الطلب أبداً.
+  if (headsUp) {
+    try { await sendFcmBroadcast({ title, body: text, seriesId: sid, notificationId: 'bc_' + b.id }); }
+    catch (e) { console.error('FCM send failed:', String(e && e.message || e).slice(0, 300)); }
+  }
   return { id: b.id, title, body: text, image: image ? absUrl(image) : '', series_id: sid, heads_up: headsUp, created_at: rel(b.at) };
 }
 function deleteBroadcast({ params }) {
@@ -2544,6 +2612,7 @@ function deleteBroadcast({ params }) {
 POST('/admin/notifications', 'admin', createBroadcast);
 POST('/admin/broadcasts', 'admin', createBroadcast);
 DEL('/admin/notifications/:id', 'admin', deleteBroadcast);
+GET('/admin/push/status', 'admin', () => ({ configured: pushConfigured() }));
 DEL('/admin/broadcasts/:id', 'admin', deleteBroadcast);
 POST('/admin/broadcasts/:id/delete', 'admin', deleteBroadcast);
 
@@ -3314,7 +3383,10 @@ VIEWS.notif=function(m){
   var list=h('div');
   var sel=h('select',{});sel.appendChild(h('option',{value:''},'بدون ربط'));api('GET','/admin/series').then(function(all){all.forEach(function(s){sel.appendChild(h('option',{value:s.id},s.title))})});
   var t=h('input',{type:'text',placeholder:'عنوان الإشعار'}),b=h('textarea',{placeholder:'نص الإشعار'}),hu=h('input',{type:'checkbox'});
-  m.appendChild(h('div',{cls:'card'},h('h2',{},'إرسال إشعار لكل المستخدمين'),h('label',{},'العنوان'),t,h('label',{},'النص'),b,h('label',{},'يفتح عملاً عند الضغط (اختياري)'),sel,h('div',{cls:'chk',style:'margin-top:12px'},hu,h('span',{},'إظهاره فوق الهاتف (إشعار منبثق)')),h('div',{style:'margin-top:12px'},h('button',{cls:'btn pri',on:{click:function(){guard(api('POST','/admin/notifications',{title:t.value,body:b.value,series_id:sel.value,heads_up:hu.checked}),'تم الإرسال').then(function(){t.value='';b.value='';hu.checked=false;load()})}}},'إرسال'))));
+  var ps=h('div',{cls:'dim',style:'margin-top:10px'},'الإشعارات الفورية (Push): …');
+  var card=h('div',{cls:'card'},h('h2',{},'إرسال إشعار لكل المستخدمين'),h('label',{},'العنوان'),t,h('label',{},'النص'),b,h('label',{},'يفتح عملاً عند الضغط (اختياري)'),sel,h('div',{cls:'chk',style:'margin-top:12px'},hu,h('span',{},'إظهاره فوق الهاتف (إشعار منبثق)')),h('div',{style:'margin-top:12px'},h('button',{cls:'btn pri',on:{click:function(){guard(api('POST','/admin/notifications',{title:t.value,body:b.value,series_id:sel.value,heads_up:hu.checked}),'تم الإرسال').then(function(){t.value='';b.value='';hu.checked=false;load()})}}},'إرسال')),ps);
+  m.appendChild(card);
+  api('GET','/admin/push/status').then(function(r){ps.textContent='الإشعارات الفورية (Push): '+(r.configured?'مفعّلة ✅':'غير مهيأة — أضف FIREBASE_SERVICE_ACCOUNT في Vercel')}).catch(function(){ps.textContent='الإشعارات الفورية (Push): تعذّر الفحص'});
   m.appendChild(list);
   function load(){api('GET','/admin/notifications').then(function(rows){list.textContent='';list.appendChild(h('div',{cls:'card'},h('h3',{},'المُرسَلة ('+rows.length+')'),table(['العنوان','النص','',''],rows.map(function(n){return [n.title,n.body,[n.heads_up?h('span',{cls:'tag ok'},'منبثق'):null,h('span',{},' '+n.created_at)],act('حذف',function(){guard(api('DELETE','/admin/notifications/'+n.id)).then(load)},'danger')]}))))})}
   load();
