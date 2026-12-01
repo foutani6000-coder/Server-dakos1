@@ -17,6 +17,15 @@
    FACEBOOK_APP_ID=  FACEBOOK_APP_SECRET=   (اختياريان: يتحقق /auth/facebook أن الرمز صادر لتطبيقك ويسمح بربط الحساب بالبريد)
    SEED_DEMO=1         (يملأ قاعدة البيانات الفارغة بـ 10 مسلسلات تجريبية)
    COUNT_VIEWS=1       (زيادة مشاهدات المسلسل عند فتح حلقاته؛ 0 لإيقافه)
+ ضبط الاستهلاك (كلها اختيارية — القيم الافتراضية مناسبة):
+   HEARTBEAT_SAVE_MS=300000   أقصى تكرار لحفظ نبضة المستخدم الواحد في القاعدة (5 دقائق)
+   VIEW_SAVE_MS=600000        أقصى تكرار لحفظ عدّاد المشاهدات (10 دقائق)
+   NEON_BACKUP_MS=120000      النسخة الاحتياطية في Neon كل دقيقتين بدل كل حفظ (0 = مع كل حفظ كما كان)
+   ONLINE_MS=360000           مدة «متصل الآن» بعد آخر نبضة (يجب أن تكون أكبر من فاصل نبضات التطبيق)
+   ACTIVITY_KEEP_DAYS=14      مدة الاحتفاظ بسجلات الأحداث والتحميلات (لا علاقة لها بالمسلسلات/الحلقات/الصور)
+   USER_UPLOAD_MAX_KB=1024    أقصى حجم لصورة يرفعها مستخدم عادي (الأدمن يبقى بحدّ MAX_UPLOAD_MB)
+   USER_UPLOADS_PER_DAY=30    USER_UPLOAD_MB_PER_DAY=12   حصة الرفع اليومية لكل مستخدم
+   TRUST_PROXY_HOPS=          عدد البروكسيات الموثوقة أمام الخادم (يُكتشف تلقائياً؛ 2 إن وُجد Cloudflare أمام Railway مثلاً)
    MAX_UPLOAD_MB=8     CORS_ORIGIN=*     ALLOW_REGISTER=1
 
  قاعدة البيانات (Neon Postgres — اختيارية لكنها لازمة على Vercel بدون Volume):
@@ -97,6 +106,21 @@ const CORS_ORIGIN = ENV.CORS_ORIGIN || '*';
 const TOKEN_TTL_USER = 10 * 365 * 24 * 3600 * 1000; // ~10 سنوات: لا تنتهي الجلسة إلا بتسجيل الخروج من التطبيق
 const TOKEN_TTL_ADMIN = 12 * 3600 * 1000; // 12 ساعة
 const NEW_EPISODE_DAYS = 14; // نافذة إشعارات «حلقة جديدة»
+
+// ───────── ضبط الاستهلاك: تقليل الكتابات والسجلات المتراكمة ─────────
+const envInt = (k, d) => { const n = parseInt(ENV[k], 10); return Number.isFinite(n) ? n : d; };
+const HEARTBEAT_SAVE_MS = envInt('HEARTBEAT_SAVE_MS', 300000); // نبضة المستخدم تُحدَّث في الذاكرة كل مرة، وتُكتب في القاعدة كل 5 دقائق فقط
+const VIEW_SAVE_MS = envInt('VIEW_SAVE_MS', 600000);           // عدّاد المشاهدات: نفس الأسلوب (يُحفظ مع أي حفظ آخر أو كل 10 دقائق)
+const NEON_BACKUP_MS = envInt('NEON_BACKUP_MS', 120000);       // الكتابة إلى Neon الاحتياطية كل دقيقتين (الفرق يتراكم تلقائياً)
+const ACTIVITY_KEEP_DAYS = envInt('ACTIVITY_KEEP_DAYS', 14);
+const CHAT_KEEP = 300;       // رسائل المحادثة الخاصة المحفوظة (كانت 2000)
+const GROUP_KEEP = 500;      // رسائل المجموعة المحفوظة (كانت 3000)
+const EVENTS_KEEP = 1000;    // أحداث النشاط في الذاكرة (كانت 5000)
+const DOWNLOADS_KEEP = 3000; // سجل التحميلات في الذاكرة (كانت 20000)
+const USER_UPLOAD_MAX = Math.max(50, envInt('USER_UPLOAD_MAX_KB', 1024)) * 1024; // صور المستخدمين ≤ 1MB
+const USER_UPLOADS_PER_DAY = envInt('USER_UPLOADS_PER_DAY', 30);
+const USER_UPLOAD_BYTES_PER_DAY = Math.max(1, parseFloat(ENV.USER_UPLOAD_MB_PER_DAY || '12')) * 1048576;
+const TRUST_PROXY_HOPS = ENV.TRUST_PROXY_HOPS !== undefined && ENV.TRUST_PROXY_HOPS !== '' ? Math.max(0, envInt('TRUST_PROXY_HOPS', 0)) : null;
 
 // ───────── توزيع المهام بين سيرفرين (خفيف + ثقيل) ─────────
 const SERVER_ROLE = (() => {
@@ -410,7 +434,7 @@ function saveNow() {
     try {
       const ok = await mongoSaveDiff();
       if (!ok) throw new Error('حفظ Mongo جزئي أو فاشل');
-      await neonBackupWrite();
+      await maybeNeonBackup(true); // حفظ صريح: نسخ فوري قسري إلى Neon (لا تأجيل) ليبقى ضمان الكتابة المزدوجة — التأجيل للحفظ الروتيني فقط
     } catch (e) {
       dirty = true;
       console.error('⚠ فشل حفظ البيانات في Mongo:', e.message);
@@ -435,7 +459,7 @@ async function flushAll() {
 }
 if (!SERVERLESS) {
   process.on('exit', () => { if (!PG && dirty) saveNow(); });
-  for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, async () => { try { await flushAll(); } catch { /* ignore */ } process.exit(0); });
+  for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, async () => { try { await flushAll(); await flushNeonBackup(); } catch { /* ignore */ } process.exit(0); });
 }
 /** Vercel: كل طلب قد يصل لنسخة مختلفة من الدالة؛ نعيد تحميل البيانات إن تغيّرت نسختها في Neon */
 let lastSync = 0;
@@ -450,8 +474,12 @@ async function syncIfStale(force) {
       const meta = await mongoGetMeta();
       const clock = meta ? Number(meta.mongo_clock || 0) : 0;
       if (clock && clock !== lastMongoClockSeen) {
-        await mongoApplyChangesSince(lastMongoClockSeen);
-        lastMongoClockSeen = clock;
+        // لا تقدّم العدّاد إلا عند نجاح التطبيق؛ عند فشل الاستطلاع
+        // (mongoApplyChangesSince يعيد false) يبقى العدّاد القديم ليُعاد
+        // الاستطلاع من النقطة نفسها في الطلب التالي — وإلا فُوّتت تلك
+        // التغييرات نهائياً (انقسام نسخ).
+        const ok = await mongoApplyChangesSince(lastMongoClockSeen);
+        if (ok) lastMongoClockSeen = clock;
       }
     } catch (e) {
       if (NEON_ON) { try { await neonEnterIdleFailover(); } catch (fe) { console.error('⚠ فشل التبديل إلى Neon:', String(fe.message).slice(0, 200)); } }
@@ -482,8 +510,9 @@ async function syncIfStale(force) {
 //    (sedhok_records) — لا مستند كامل في أي مكان.
 //  • الكتابة: فرق الكيانات فقط عند كل saveNow → Mongo أولاً ثم Neon.
 //  • عند فشل Mongo: الكتابة إلى Neon + سجل دمج عائد (merge_queue في Neon).
-//  • عند عودة Mongo: دمج عائد حسب المعرّف؛ وإن تقدّم mongo_clock أثناء
-//    التوقف يُعلَّق الدمج للمراجعة (لا يُكتب فوق بيانات أحدث أبداً).
+//  • عند عودة Mongo: دمج عائد حسب المعرّف (اتحاد)؛ وإن تقدّم mongo_clock
+//    أثناء التوقف يُدمج اتحادياً تلقائياً (تُملأ الحقول الغائبة فقط، ولا
+//    يُكتب فوق بيانات أحدث ولا يُمسح شيء أبداً).
 //  • الحذف تومبستون {_deleted:true} لا حذف فعلي — ليظهر في استطلاع
 //    «المتغير منذ» فتلتقطه النسخ الأخرى.
 //  • بلا MONGODB_URI (أو بلا حزمة mongodb): الوضع neon فقط (سلوك Neon
@@ -507,7 +536,7 @@ const DUAL_ENABLED = MONGO_ON && NEON_ON; // كتابة مزدوجة ممكنة 
 let dualMode = MONGO_ON ? 'mongo' : 'neon'; // 'mongo' (أساسية) | 'neon' (احتياطية)
 let mongoVerAtFailover = 0;    // mongo_clock لحظة التوقف (لكشف كتابة أثناء التوقف)
 let dualClock = 0;             // ساعة Mongo الأحادية (ذرّية عبر findOneAndUpdate)
-let lastMergeStatus = 'clean'; // 'clean' | 'failover' | 'merged' | 'needs_review'
+let lastMergeStatus = 'clean'; // 'clean' | 'failover' | 'merged' ('needs_review' قيمة قديمة لم يعد الكود يضبطها — الدمج الاتحادي يحلّ محل التعليق)
 let mongoDownUntil = 0;        // حتى متى نعتبر Mongo متعطلة (بعد فشل)
 let mongoSnapshot = null;      // آخر نسخة من db زُامنت إلى Mongo
 let neonSnapshot = null;       // آخر نسخة من db زُامنت إلى Neon المُقسَّمة
@@ -583,13 +612,23 @@ async function mongoRemove(collName, id, syncVer) {
   }
 }
 // الكيانات المتغيرة منذ ساعة (بما فيها التومبستون) — الاستطلاع الرخيص.
+// ملاحظة: مجموعة 'files' (الأغلفة، base64) مستثناة عمداً — الأغلفة تُقرأ
+// عند الطلب فقط عبر mongoFileGet وتُحفظ في fileCache، ولا تعيش في وثيقة
+// الذاكرة أبداً (dualUpsertIntoDoc يتجاهلها)، فسحبها هنا نقل مهدور.
+// الحدّ شمولي ($gte) لا حصري ($gt) — عمداً: ساعة meta تُرفع ذرّياً
+// (mongoNextClock) قبل كتابة البيانات، فنسخة تستطلع بين الرفع والكتابة
+// ترى الساعة الجديدة ولا تجد البيانات بعد؛ ولو تقدّم عدّادها حينها
+// (مع $gt) لما عادت لتلك البيانات أبداً لأنها تحمل الساعة نفسها.
+// مع $gte يعيد الاستطلاع التالي جلب الكيانات ذات الساعة الحدّية نفسها،
+// وإعادة تطبيقها آمنة (dualUpsertIntoDoc يدمج بالمعرّف، والأحداث تُمنع
+// من التكرار بمفتاح تجزئة المحتوى).
 async function mongoFindChanged(sinceClock) {
   const d = await mongoDb(); if (!d) return null;
-  const names = ['meta', 'settings', 'series', 'episodes', 'users', 'libraries', 'ratings', 'watch', 'resets', 'news', 'posts', 'comments', 'broadcasts', 'chats', 'groups', 'reports', 'friendships', 'friend_requests', 'follows', 'activity_seen', 'activity_events', 'activity_downloads', 'files'];
+  const names = ['meta', 'settings', 'series', 'episodes', 'users', 'libraries', 'ratings', 'watch', 'resets', 'news', 'posts', 'comments', 'broadcasts', 'chats', 'groups', 'reports', 'friendships', 'friend_requests', 'follows', 'activity_seen', 'activity_events', 'activity_downloads'];
   const out = [];
   try {
     for (const n of names) {
-      const docs = await d.collection(n).find({ _sync_ver: { $gt: sinceClock } }).toArray();
+      const docs = await d.collection(n).find({ _sync_ver: { $gte: sinceClock } }).toArray();
       for (const doc of docs) out.push({ coll: n, doc });
     }
     return out;
@@ -637,9 +676,13 @@ async function mongoEnsureIndexes() {
   catch (e) { dualLogWarn('⚠ فشل إنشاء فهارس Mongo (تُعاد لاحقاً): ' + String(e.message).slice(0, 150)); }
 }
 // قراءة كل المجموعات (للمصالحة والتحميل من Mongo) — كائن {collection: [docs]}
+// ملاحظة: مجموعة 'files' (أغلفة المسلسلات، base64، عدة ميغا) مستثناة عمداً —
+// mongoDocsToDoc لا يضعها في وثيقة الذاكرة أبداً (تُقرأ عند الطلب فقط عبر
+// mongoFileGet + fileCache)، فقراءتها عند كل إقلاع بارد كانت تنقل ميغات
+// ثم تُرمى. استثناؤها يقلّص كل تحميل كامل إلى بيانات الوثيقة فقط (~1MB).
 async function mongoReadAll() {
   const d = await mongoDb(); if (!d) return null;
-  const names = ['meta', 'settings', 'series', 'episodes', 'users', 'libraries', 'ratings', 'watch', 'resets', 'news', 'posts', 'comments', 'broadcasts', 'chats', 'groups', 'reports', 'friendships', 'friend_requests', 'follows', 'activity_seen', 'activity_events', 'activity_downloads', 'files'];
+  const names = ['meta', 'settings', 'series', 'episodes', 'users', 'libraries', 'ratings', 'watch', 'resets', 'news', 'posts', 'comments', 'broadcasts', 'chats', 'groups', 'reports', 'friendships', 'friend_requests', 'follows', 'activity_seen', 'activity_events', 'activity_downloads'];
   const out = {};
   try { for (const n of names) out[n] = await d.collection(n).find({}).toArray(); return out; }
   catch (e) { mongoDown(e); return null; }
@@ -799,8 +842,8 @@ function dualUpsertIntoDoc(doc, coll, id, mdoc) {
       if (i >= 0) list[i] = d; else list.push(d); return true;
     }
     case 'activity_seen': { const o = { ...d }; delete o.user_id; doc.activity.seen[mdoc.user_id || id] = o; return true; }
-    case 'activity_events': { doc.activity.events.push(d); return true; }
-    case 'activity_downloads': { doc.activity.downloads.push(d); return true; }
+    case 'activity_events': { const k = 'ev_' + contentHash(d); if (!doc.activity.events.some((e) => 'ev_' + contentHash(e) === k)) doc.activity.events.push(d); return true; }
+    case 'activity_downloads': { const k = 'dl_' + contentHash(d); if (!doc.activity.downloads.some((e) => 'dl_' + contentHash(e) === k)) doc.activity.downloads.push(d); return true; }
     case 'settings': { doc.settings = d; return true; }
     case 'meta': {
       if (mdoc.doc_version !== undefined) doc.v = mdoc.doc_version;
@@ -851,24 +894,109 @@ function dualRemoveFromDoc(doc, coll, id) {
   }
 }
 
+// دمج اتحادي لحقول كيانين (للدمج العائد عند تقدّم ساعة Mongo أثناء
+// التوقف): يملأ الحقول الغائبة/الفارغة في نسخة Mongo من نسخة Neon،
+// ويوحّد القوائم (بلا تكرار)، ولا يكتب فوق قيمة غير فارغة أبداً ولا
+// يحذف شيئاً — اتحاد لا كتابة فوق.
+function unionMergeEntity(mongoDoc, neonDoc) {
+  const out = { ...mongoDoc };
+  const isEmpty = (v) => v === undefined || v === null || v === '' || (Array.isArray(v) && v.length === 0);
+  const unionArrays = (a, b) => {
+    const seen = new Set(a.map((x) => stableStringify(x)));
+    const merged = [...a];
+    for (const x of b) { const k = stableStringify(x); if (!seen.has(k)) { seen.add(k); merged.push(x); } }
+    return merged;
+  };
+  for (const k of Object.keys(neonDoc || {})) {
+    const mv = out[k], nv = neonDoc[k];
+    if (mv === undefined || isEmpty(mv)) { out[k] = nv; continue; }
+    if (Array.isArray(mv) && Array.isArray(nv)) { out[k] = unionArrays(mv, nv); continue; }
+    if (mv && nv && typeof mv === 'object' && typeof nv === 'object') { out[k] = unionMergeEntity(mv, nv); continue; }
+    // قيمة غير فارغة في الطرفين وتختلف: تبقى نسخة Mongo (الأساسية).
+  }
+  return out;
+}
+// الكيان الحالي في الوثيقة (للدمج الاتحادي): الكيان نفسه إن وُجد، وnull
+// إن غاب، وundefined إن كان النوع غير مدعوم للبحث (يُتخطَّى للمراجعة).
+function dualGetFromDoc(doc, coll, id) {
+  switch (coll) {
+    case 'series': return doc.series.find((s) => s.id === id) || null;
+    case 'episodes': {
+      const parts = String(id).split(':'); const list = doc.episodes[parts[0]];
+      if (!list) return null;
+      return list.find((e) => (e.season || 1) === Number(parts[1]) && e.number === Number(parts[2])) || null;
+    }
+    case 'users': return doc.users.find((u) => u.id === id) || null;
+    case 'libraries': return (id in (doc.libraries || {})) ? doc.libraries[id] : null;
+    case 'ratings': { const idx = String(id).indexOf(':'); const sid = id.slice(0, idx), uid_ = id.slice(idx + 1); return (doc.ratings[sid] && (uid_ in doc.ratings[sid])) ? doc.ratings[sid][uid_] : null; }
+    case 'watch': { const idx = String(id).indexOf(':'); const uid_ = id.slice(0, idx), k = id.slice(idx + 1); return (doc.watch[uid_] && (k in doc.watch[uid_])) ? doc.watch[uid_][k] : null; }
+    case 'resets': return (id in (doc.resets || {})) ? doc.resets[id] : null;
+    case 'news': case 'posts': case 'comments': case 'broadcasts': case 'chats': case 'groups': case 'reports': {
+      const list = doc[coll] || [];
+      return list.find((x) => (x.id ? x.id === id : coll + '_' + contentHash(x) === id)) || null;
+    }
+    case 'friendships': case 'friend_requests': case 'follows': {
+      const list = doc[coll] || [];
+      const keyOf = (x) => (coll === 'friendships' ? x.a + ':' + x.b : x.from + ':' + x.to);
+      return list.find((x) => keyOf(x) === id) || null;
+    }
+    case 'activity_seen': return (id in ((doc.activity || {}).seen || {})) ? doc.activity.seen[id] : null;
+    case 'activity_events': return (doc.activity.events || []).find((e) => 'ev_' + contentHash(e) === id) || null;
+    case 'activity_downloads': return (doc.activity.downloads || []).find((e) => 'dl_' + contentHash(e) === id) || null;
+    case 'settings': return doc.settings || null;
+    default: return undefined;
+  }
+}
+
 // تطبيق سجل الدمج العائد على الوثيقة الأساسية (نسخة عنها — لا يمسّ الأصل).
 // قاعدة التعارض: كيانات السجل تأتي من مخزن التوقف حتماً (الأساسية كانت
 // متوقفة فلا يمكن أن تكون قد تغيّرت من جهتها)؛ وما عداها يبقى كما هو.
-function applyMergeBack(baseDoc, entries, sourceById) {
+// unionSafe=true (تقدّمت ساعة Mongo أثناء التوقف): الدمج اتحاد لا كتابة
+// فوق — الكيان الغائب يُضاف، والموجود في الطرفين تُدمج حقوله (تُملأ
+// الغائبة/الفارغة فقط)، والحذف يُتخطَّى (لا مسح أبداً). التعارضات تُسجَّل
+// في conflicts للمراجعة دون تعطيل الدمج.
+function applyMergeBack(baseDoc, entries, sourceById, unionSafe) {
   const doc = JSON.parse(JSON.stringify(baseDoc));
-  let applied = 0; const skipped = [];
+  let applied = 0; const skipped = []; const conflicts = [];
   for (const e of entries) {
     if (e.op === 'delete') {
+      if (unionSafe) { skipped.push(e.collection + ':' + e.entity_id + ' (حذف: مُتخطَّى في الدمج الاتحادي — لا مسح)'); continue; }
       if (dualRemoveFromDoc(doc, e.collection, e.entity_id)) applied++;
       else skipped.push(e.collection + ':' + e.entity_id + ' (حذف: غير موجود في Neon)');
       continue;
     }
     const m = sourceById[e.collection] && sourceById[e.collection].get(e.entity_id);
     if (!m) { skipped.push(e.collection + ':' + e.entity_id + ' (بلا نسخة في Mongo)'); continue; }
+    if (unionSafe) {
+      // الأحداث: موجودة أصلاً بنفس المفتاح تعني تكراراً — تُتخطَّى.
+      if (e.collection === 'activity_events' || e.collection === 'activity_downloads') {
+        const cur = dualGetFromDoc(doc, e.collection, e.entity_id);
+        if (cur) { skipped.push(e.collection + ':' + e.entity_id + ' (موجود أصلاً — لا تكرار)'); continue; }
+        if (dualUpsertIntoDoc(doc, e.collection, e.entity_id, m)) applied++;
+        else skipped.push(e.collection + ':' + e.entity_id + ' (تعذّر التطبيق)');
+        continue;
+      }
+      const cur = dualGetFromDoc(doc, e.collection, e.entity_id);
+      if (cur === undefined) { skipped.push(e.collection + ':' + e.entity_id + ' (تعارض: يُراجَع يدوياً — أُبقيت نسخة Mongo)'); conflicts.push(e.collection + ':' + e.entity_id); continue; }
+      if (cur === null) {
+        if (dualUpsertIntoDoc(doc, e.collection, e.entity_id, m)) applied++;
+        else skipped.push(e.collection + ':' + e.entity_id + ' (تعذّر التطبيق)');
+        continue;
+      }
+      if (cur && typeof cur === 'object' && !Array.isArray(cur)) {
+        const merged = unionMergeEntity(cur, stripSync(m));
+        if (dualUpsertIntoDoc(doc, e.collection, e.entity_id, merged)) { applied++; conflicts.push(e.collection + ':' + e.entity_id + ' (اتحاد حقول)'); }
+        else skipped.push(e.collection + ':' + e.entity_id + ' (تعذّر التطبيق)');
+      } else {
+        skipped.push(e.collection + ':' + e.entity_id + ' (تعارض قيمة: أُبقيت نسخة Mongo)');
+        conflicts.push(e.collection + ':' + e.entity_id);
+      }
+      continue;
+    }
     if (dualUpsertIntoDoc(doc, e.collection, e.entity_id, m)) applied++;
     else skipped.push(e.collection + ':' + e.entity_id + ' (تعذّر التطبيق)');
   }
-  return { doc, applied, skipped };
+  return { doc, applied, skipped, conflicts };
 }
 
 // ───────── طبقة Neon المُقسَّمة (الاحتياطية) — سجلات مستقلة ─────────
@@ -1025,12 +1153,17 @@ async function mongoEnsureSnapshot() {
   await mongoEnsureIndexes();
   return 'loaded';
 }
-async function neonEnsureSnapshot() {
+async function neonEnsureSnapshot(forceLoad) {
   if (neonSnapshot) return 'cached';
   const rows = await neonLoadKind('meta');
   let synced = -1;
   for (const r of rows || []) { try { const d = JSON.parse(r.v); if (d && d._id === 'meta') synced = Number(d.mongo_clock_synced || 0); } catch { /* ignore */ } }
-  if (synced >= 0 && synced === dualClock) { neonSnapshot = cloneDoc(db); return 'in-sync'; }
+  // الاختصار «in-sync» آمن فقط عندما تكون الذاكرة مطابقة لحالة Neon
+  // (بلا تعديلات معلّقة). في neonSaveDiff توجد تعديلات معلّقة حتماً
+  // (وهذا سبب الحفظ أصلاً)، فأخذ الذاكرة الحالية كلقطة يجعل الفرق
+  // فارغاً ويضيع التعديل (بلا كتابة وبلا سجل) — لذلك يُجبر التحميل
+  // الحقيقي من Neon عند forceLoad.
+  if (!forceLoad && synced >= 0 && synced === dualClock) { neonSnapshot = cloneDoc(db); return 'in-sync'; }
   const all = await neonLoadAll();
   if (!all) throw new Error('تعذّرت قراءة Neon المُقسَّمة');
   neonSnapshot = neonDocsToDoc(all);
@@ -1061,8 +1194,9 @@ async function mongoSaveDiff() {
   try {
     await mongoEnsureSnapshot();
     if (dualIsDocEmpty(db)) return false;
-    const ops = diffDocs(mongoSnapshot, db);
-    if (!ops.length) return true;
+    const raw = diffDocs(mongoSnapshot, db);
+    const ops = dropLogDeletes(raw);
+    if (!ops.length) { if (raw.length) mongoSnapshot = cloneDoc(db); return true; }
     const clock = await mongoNextClock();
     if (!clock) return false;
     dualClock = clock;
@@ -1074,17 +1208,54 @@ async function mongoSaveDiff() {
   } catch (e) { dualLogWarn('⚠ فشلت الكتابة إلى Mongo: ' + String(e.message).slice(0, 200)); return false; }
 }
 // الكتابة المزدوجة إلى Neon المُقسَّمة بعد حفظ Mongo (لا تفشل الطلب أبداً).
+// سجلات النشاط (أحداث/تحميلات): القصّ الدوري للقائمة في الذاكرة لا يُكتب كحذف (يولّد تومبستون دائماً في Neon/Mongo).
+// التنظيف الفعلي بالعمر يتم في pruneOldActivity. لا علاقة لهذا بالمسلسلات أو الحلقات أو الصور.
+const LOG_COLLS = ['activity_events', 'activity_downloads'];
+const dropLogDeletes = (ops) => ops.filter((op) => !(op.op === 'delete' && LOG_COLLS.includes(op.coll)));
+// النسخة الاحتياطية في Neon مؤجَّلة: كل NEON_BACKUP_MS بدل كل حفظ. الفرق يُحسب دائماً من لقطة Neon
+// فيتراكم تلقائياً ولا يضيع شيء؛ وعند فشل Mongo يكتب neonFailoverSave كل الفرق المتراكم.
+let lastNeonBackup = now(); // من لحظة الإقلاع: النسخة الباردة لا تفتح Neon عند أول حفظ
+let neonBackupPending = false;
+let neonBackupTimer = null;
+let neonMetaClock = -1;     // آخر mongo_clock_synced كُتب فعلاً في Neon (يمنع كتابة meta بلا تغيير)
+async function maybeNeonBackup(force) {
+  if (!NEON_ON || dualMode !== 'mongo') return;
+  const t = now();
+  if (!force && NEON_BACKUP_MS > 0 && t - lastNeonBackup < NEON_BACKUP_MS) {
+    neonBackupPending = true;
+    if (!SERVERLESS && !neonBackupTimer) { // خادم دائم: مؤقّت يكمل النسخ بعد انتهاء المهلة حتى لو لم يأتِ حفظ جديد
+      neonBackupTimer = setTimeout(() => {
+        neonBackupTimer = null;
+        saving = (saving || Promise.resolve()).then(() => maybeNeonBackup(true)).catch(() => {});
+      }, NEON_BACKUP_MS - (t - lastNeonBackup) + 500);
+      if (neonBackupTimer.unref) neonBackupTimer.unref();
+    }
+    return;
+  }
+  lastNeonBackup = t; neonBackupPending = false;
+  await neonBackupWrite();
+}
+async function flushNeonBackup() {
+  if (!neonBackupPending) return;
+  saving = (saving || Promise.resolve()).then(() => maybeNeonBackup(true)).catch(() => {});
+  await saving;
+}
 async function neonBackupWrite() {
   if (!NEON_ON) return;
   try {
-    await neonEnsureSnapshot();
+    if ((await neonEnsureSnapshot()) === 'in-sync') neonMetaClock = dualClock;
     if (dualIsDocEmpty(db)) return;
-    const ops = diffDocs(neonSnapshot, db);
-    if (!ops.length) { await neonSetMeta({ mongo_clock_synced: dualClock }); return; }
+    const raw = diffDocs(neonSnapshot, db);
+    const ops = dropLogDeletes(raw);
+    if (!ops.length) {
+      if (raw.length) neonSnapshot = cloneDoc(db);
+      if (neonMetaClock !== dualClock && await neonSetMeta({ mongo_clock_synced: dualClock })) neonMetaClock = dualClock;
+      return;
+    }
     const applied = await neonSaveOps(ops);
     if (applied === ops.length) {
       neonSnapshot = cloneDoc(db);
-      await neonSetMeta({ mongo_clock_synced: dualClock });
+      if (await neonSetMeta({ mongo_clock_synced: dualClock })) neonMetaClock = dualClock;
     } else dualLogWarn('⚠ مزامنة Neon جزئية: ' + applied + '/' + ops.length + ' — تُعاد في الحفظ التالي');
   } catch (e) { dualLogWarn('⚠ فشلت المزامنة إلى Neon: ' + String(e.message).slice(0, 200)); }
 }
@@ -1092,10 +1263,11 @@ async function neonBackupWrite() {
 async function neonSaveDiff() {
   if (!NEON_ON) return false;
   try {
-    await neonEnsureSnapshot();
+    await neonEnsureSnapshot(true); // تحميل حقيقي: توجد تعديلات معلّقة (اختصار in-sync يضيعها)
     if (dualIsDocEmpty(db)) return false;
-    const ops = diffDocs(neonSnapshot, db);
-    if (!ops.length) return true;
+    const raw = diffDocs(neonSnapshot, db);
+    const ops = dropLogDeletes(raw);
+    if (!ops.length) { if (raw.length) neonSnapshot = cloneDoc(db); return true; }
     const applied = await neonSaveOps(ops);
     if (applied !== ops.length) { dualLogWarn('⚠ كتابة Neon جزئية أثناء التوقف: ' + applied + '/' + ops.length); return false; }
     // السجل إلزامي: كتابة بلا قيد دمج = كتابة تضيع عند العودة — فشل هنا
@@ -1127,7 +1299,7 @@ async function neonEnterIdleFailover() {
   console.error('⚠ Mongo لا تستجيب — التبديل إلى Neon الاحتياطية');
   try {
     await neonEnsureSnapshot();
-    const ops = diffDocs(neonSnapshot, db);
+    const ops = dropLogDeletes(diffDocs(neonSnapshot, db));
     if (ops.length) {
       const applied = await neonSaveOps(ops);
       if (applied === ops.length) {
@@ -1193,12 +1365,13 @@ async function tryMergeBack() {
     const meta = await mongoGetMeta();
     if (!meta) return 'skip'; // Mongo ما زالت غير متاحة
     const currentClock = Number(meta.mongo_clock || 0);
-    if (currentClock !== mongoVerAtFailover) {
-      lastMergeStatus = 'needs_review';
-      await neonSetMeta({ merge_status: 'needs_review', merge_reason: 'mongo clock advanced during outage' });
-      console.error('⚠ الدمج العائد معلَّق للمراجعة: تقدّم mongo_clock أثناء التوقف (السجل محفوظ في merge_queue)');
-      return 'needs_review';
-    }
+    // تقدّم الساعة أثناء التوقف كان يعلّق الدمج نهائياً (needs_review) —
+    // انقسام دائم بين النسخ. الآن يُدمج تلقائياً باتحاد آمن: الكيانات
+    // الغائبة تُضاف، والموجودة في الطرفين تُدمج حقولها دون كتابة فوق،
+    // والحذف يُتخطَّى. (لا مسح أبداً؛ التعارضات تُسجَّل للمراجعة دون
+    // تعطيل الدمج.)
+    const unionSafe = currentClock !== mongoVerAtFailover;
+    if (unionSafe) console.error('⚠ تقدّم mongo_clock أثناء التوقف (' + mongoVerAtFailover + ' -> ' + currentClock + ') — دمج اتحادي تلقائي (لا تعليق)');
     const journal = await neonJournalRead();
     if (!journal || !journal.length) {
       const loaded = await mongoLoadDoc();
@@ -1239,7 +1412,7 @@ async function tryMergeBack() {
       return 'failed';
     }
     // الوثيقة الأساسية: نسخة Mongo الحالية (محمّلة أعلاه)
-    const merged = applyMergeBack(db, entries, neonById);
+    const merged = applyMergeBack(db, entries, neonById, unionSafe);
     db = Object.assign(emptyDb(), merged.doc);
     normalizeDb(false);
     await saveNow(); // يكتب المدموج إلى Mongo + يزامنه إلى Neon
@@ -1248,6 +1421,7 @@ async function tryMergeBack() {
     await neonSetMeta({ mongo_clock_synced: dualClock, merge_status: 'merged' });
     lastMergeStatus = 'merged';
     if (merged.skipped.length) console.error('⚠ دمج عائد: تخطّى ' + merged.skipped.length + ' قيداً: ' + merged.skipped.slice(0, 5).join('؛ '));
+    if (merged.conflicts && merged.conflicts.length) console.error('⚠ دمج عائد: ' + merged.conflicts.length + ' تعارضاً (اتحاد آمن — أُبقيت نسخة Mongo): ' + merged.conflicts.slice(0, 5).join('؛ '));
     console.log('  عادت Mongo — دُمجت ' + merged.applied + ' كتابة من Neon');
     return 'merged:' + merged.applied;
   } catch (e) {
@@ -1840,14 +2014,33 @@ const IMG_TYPES = {
   webp: (b) => b.length > 12 && b.subarray(0, 4).toString() === 'RIFF' && b.subarray(8, 12).toString() === 'WEBP',
 };
 /** يحفظ صورة مرفوعة (بعد فحص محتواها الحقيقي) ويعيد مسارها /uploads/xxx */
-function saveImage(file) {
+const fmtSize = (n) => (n >= 1048576 ? (Math.round(n / 104857.6) / 10) + ' ميغابايت' : Math.round(n / 1024) + ' كيلوبايت');
+function checkImage(file, max) {
   if (!file || !file.data || !file.data.length) throw bad('ملف فارغ');
-  if (file.data.length > MAX_UPLOAD) throw new HttpError(413, 'الصورة أكبر من ' + Math.round(MAX_UPLOAD / 1048576) + ' ميغابايت');
+  if (file.data.length > max) throw new HttpError(413, 'الصورة أكبر من ' + fmtSize(max) + '، صغّرها ثم أعد المحاولة');
   const ext = Object.keys(IMG_TYPES).find((k) => IMG_TYPES[k](file.data));
   if (!ext) throw bad('الملف ليس صورة مدعومة (png / jpg / gif / webp)');
+  return ext;
+}
+function storeImage(file, max) {
+  const ext = checkImage(file, max);
   const name = now().toString(36) + crypto.randomBytes(6).toString('hex') + '.' + ext;
   filePut(name, file.data, MIME[ext]);
   return '/uploads/' + name;
+}
+/** رفع الأدمن (الحدّ MAX_UPLOAD). لا تمرّر له فهرساً: يُستعمل مع .map(saveImage) */
+function saveImage(file) { return storeImage(file, MAX_UPLOAD); }
+/** رفع المستخدم العادي: سقف حجم أصغر + حصة يومية (تُسجَّل في سجل العضو فتصمد عبر نسخ Vercel). يتحقق من الكل قبل حفظ أي ملف. */
+function saveUserImages(user, list) {
+  const files = (list || []).filter(Boolean);
+  files.forEach((f) => checkImage(f, USER_UPLOAD_MAX));
+  const day = new Date().toISOString().slice(0, 10);
+  const q = user.upl && user.upl.d === day ? user.upl : { d: day, n: 0, b: 0 };
+  const n = q.n + files.length; const b = q.b + files.reduce((a, f) => a + f.data.length, 0);
+  if (n > USER_UPLOADS_PER_DAY || b > USER_UPLOAD_BYTES_PER_DAY) throw new HttpError(429, 'وصلت للحد اليومي لرفع الصور، حاول غداً');
+  const paths = files.map((f) => storeImage(f, USER_UPLOAD_MAX));
+  user.upl = { d: day, n, b };
+  return paths;
 }
 
 const MIME = { png: 'image/png', jpg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp' };
@@ -1917,9 +2110,24 @@ function rateLimit(ip, key, max, windowMs) {
 }
 setInterval(() => { const t = now(); for (const [k, v] of attempts) if (!v.some((x) => t - x < 3600000)) attempts.delete(k); }, 600000).unref();
 
+function isPrivateIp(ip) {
+  const s = String(ip || '').toLowerCase().replace(/^::ffff:/, '');
+  if (s === '::1' || /^f[cd][0-9a-f]{2}:/.test(s) || s.startsWith('fe80:')) return true;
+  const m = /^(\d+)\.(\d+)\.\d+\.\d+$/.exec(s);
+  if (!m) return false;
+  const a = +m[1]; const b = +m[2];
+  return a === 10 || a === 127 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31) || (a === 100 && b >= 64 && b <= 127) || (a === 169 && b === 254);
+}
+/** عنوان العميل بلا ثقة عمياء بـ X-Forwarded-For (أول قيمة يضعها العميل نفسه فيزوّرها ليتجاوز حدّ المعدّل).
+ *  نقرأ القيمة التي أضافها البروكسي الموثوق (من اليمين). بلا بروكسي: عنوان الاتصال المباشر. */
 function clientIp(req) {
-  const xf = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
-  return xf || req.socket.remoteAddress || '';
+  const sock = String(req.socket.remoteAddress || '');
+  const hdr = (k) => String(req.headers[k] || '').split(',')[0].trim();
+  if (ENV.VERCEL) { const v = hdr('x-vercel-forwarded-for') || hdr('x-real-ip'); if (v) return v; }
+  const parts = String(req.headers['x-forwarded-for'] || '').split(',').map((x) => x.trim()).filter(Boolean);
+  const hops = TRUST_PROXY_HOPS !== null ? TRUST_PROXY_HOPS : (ENV.VERCEL || isPrivateIp(sock) ? 1 : 0); // اتصال من شبكة خاصة = بروكسي استضافة
+  if (hops > 0 && parts.length) return parts[Math.max(0, parts.length - hops)];
+  return sock;
 }
 function baseUrl(req) {
   if (PUBLIC_URL) return PUBLIC_URL;
@@ -2135,11 +2343,14 @@ function sections() {
   const featured = feat.length ? feat.map((id) => vis.find((s) => s.id === id)).filter(Boolean) : vis.slice(0, 5);
   return { featured, suggestions: vis.slice().reverse(), latest: fresh, popular: byViews };
 }
-GET('/home', 'none', () => {
+GET('/home', 'none', ({ q }) => {
   const s = sections();
+  // ?limit=<n>: حد أقصى لكل قسم (بلا limit: الكل كما قبل — توافق مع التطبيق الحالي).
+  const lim = parseInt(q.limit, 10);
+  const cap = (arr) => (lim > 0 ? arr.slice(0, Math.min(lim, 200)) : arr);
   return {
-    featured: s.featured.map(seriesPublic), suggestions: s.suggestions.map(seriesPublic),
-    latest: s.latest.map(seriesPublic), popular: s.popular.map(seriesPublic),
+    featured: cap(s.featured).map(seriesPublic), suggestions: cap(s.suggestions).map(seriesPublic),
+    latest: cap(s.latest).map(seriesPublic), popular: cap(s.popular).map(seriesPublic),
     // إضافات اختيارية (لا يقرؤها التطبيق الحالي)
     announcement: db.settings.announcement, sections: Object.fromEntries(Object.keys(HOME_SECTIONS).map((k) => [k, db.settings.sections[k] !== false])),
   };
@@ -2200,6 +2411,17 @@ function searchSeries(q) {
     new: (a, b) => (b.is_new ? 1 : 0) - (a.is_new ? 1 : 0) || (created[b.id] || 0) - (created[a.id] || 0),
   };
   rows.sort(sorters[q.sort] || sorters.new);
+  // ?since=<ms>: الاستطلاع التفاضلي — يعيد فقط الأعمال الجديدة أو التي أُضيفت
+  // لها حلقات منذ since. بلا since: القائمة الكاملة كما قبل (توافق مع العملاء القدامى).
+  const sinceMs = parseInt(q.since, 10) || 0;
+  if (sinceMs) {
+    const changed = new Set();
+    for (const s of db.series) {
+      if ((s.created_at || 0) >= sinceMs) { changed.add(s.id); continue; }
+      for (const e of db.episodes[s.id] || []) { if (e.added_at && e.added_at >= sinceMs) { changed.add(s.id); break; } }
+    }
+    return rows.filter((r) => changed.has(r.id));
+  }
   return rows;
 }
 GET('/search', 'none', ({ q }) => {
@@ -2207,7 +2429,11 @@ GET('/search', 'none', ({ q }) => {
   if (q.page || q.limit) { const p = paginate(rows.map((r) => seriesById(r.id)), q); return p; }
   return rows;
 });
-GET('/series', 'none', ({ q }) => searchSeries(q));
+GET('/series', 'none', ({ q }) => {
+  const rows = searchSeries(q);
+  const lim = parseInt(q.limit, 10);
+  return lim > 0 ? rows.slice(0, Math.min(lim, 500)) : rows; // ?limit=<n>: حد أقصى (بلا limit: الكل كما قبل)
+});
 GET('/series/:id', 'optional', ({ params, user }) => {
   const s = seriesById(params.id);
   if (!s || isHidden(s.id)) throw notFound('العمل غير موجود');
@@ -2218,15 +2444,24 @@ GET('/series/:id', 'optional', ({ params, user }) => {
 });
 
 const viewSeen = new Map();
-GET('/series/:id/episodes', 'none', ({ params, ip }) => {
+let lastViewSave = 0;
+/** العدّاد يزداد في الذاكرة دائماً ويُكتب مع أي حفظ آخر؛ حفظ مستقل كل VIEW_SAVE_MS فقط (بدل حفظ مع كل مشاهدة) */
+function viewsSave() { if (now() - lastViewSave > VIEW_SAVE_MS) { lastViewSave = now(); lazySave(); } }
+GET('/series/:id/episodes', 'none', ({ params, ip, q }) => {
   const s = seriesById(params.id);
   if (!s || isHidden(s.id)) throw notFound('العمل غير موجود');
   if (COUNT_VIEWS) {
     const k = ip + '|' + s.id; const t = now();
-    if (!viewSeen.has(k) || t - viewSeen.get(k) > 30 * 60000) { viewSeen.set(k, t); s.views = (s.views || 0) + 1; save(); }
+    if (!viewSeen.has(k) || t - viewSeen.get(k) > 30 * 60000) { viewSeen.set(k, t); s.views = (s.views || 0) + 1; viewsSave(); }
     if (viewSeen.size > 20000) viewSeen.clear();
   }
-  return sortEpisodes((db.episodes[s.id] || []).slice()).map(episodePublic);
+  // ?since=<ms>: يعيد فقط الحلقات المضافة منذ since. ?limit=<n>: حد أقصى. بلا وسائط: الكل كما قبل.
+  let list = sortEpisodes((db.episodes[s.id] || []).slice());
+  const sinceMs = parseInt(q.since, 10) || 0;
+  if (sinceMs) list = list.filter((e) => e.added_at && e.added_at >= sinceMs);
+  const lim = parseInt(q.limit, 10);
+  if (lim > 0) list = list.slice(0, Math.min(lim, 500));
+  return list.map(episodePublic);
 });
 GET('/series/:id/related', 'none', ({ params, q }) => {
   const s = seriesById(params.id);
@@ -2413,13 +2648,17 @@ GET('/notifications', 'optional', ({ q, user }) => {
     });
   }
 
-  // 4) إشعارات الأدمن العامة
-  for (const b of db.broadcasts) out.push({ id: 'bc_' + b.id, kind: 'broadcast', title: b.title, body: b.body, image: b.image ? absUrl(b.image) : null, created_at: rel(b.at), created_ts: b.at, series_id: b.series_id || null, chapter: null, heads_up: !!b.heads_up, read: false, _at: b.at });
+  // 4) إشعارات الأدمن العامة (ضمن نافذة الأيام الأخيرة فقط — لا إشعارات قديمة).
+  for (const b of db.broadcasts) {
+    if (!b.at || b.at < since) continue;
+    out.push({ id: 'bc_' + b.id, kind: 'broadcast', title: b.title, body: b.body, image: b.image ? absUrl(b.image) : null, created_at: rel(b.at), created_ts: b.at, series_id: b.series_id || null, chapter: null, heads_up: !!b.heads_up, read: false, _at: b.at });
+  }
 
   // ?since=<ms>: الاستطلاع الدوري يأخذ الجديد فقط (الاستطلاع الهادئ يرد []).
+  // بلا since (عملاء قدامى): أحدث 10 فقط — حتى لا تُجلب القائمة كاملة كل استطلاع.
   const sinceMs = parseInt(q.since, 10) || 0;
   const list = sinceMs ? notificationsSince(out, sinceMs) : out;
-  return list.sort((a, b) => b._at - a._at).slice(0, 60).map(({ _at, ...r }) => r);
+  return list.sort((a, b) => b._at - a._at).slice(0, sinceMs ? 60 : 10).map(({ _at, ...r }) => r);
 });
 
 /** إشعارات الأدمن لشريط إشعارات الهاتف. يفحصها التطبيق دورياً (WorkManager) حتى وهو مغلق.
@@ -2560,7 +2799,7 @@ POST('/posts', 'user', ({ user, body, files }) => {
   const poll = buildPoll(body.poll);
   if (!text && !imgs.length && !poll) throw bad('اكتب نصاً أو أرفق صورة');
   throttle(user.id, 6, 60000);
-  const p = { id: uid('p'), author_id: user.id, tag: str(body.tag, 30), body: text, images: imgs.map(saveImage), poll, reactions: {}, base_reactions: {}, privacy: mergePrivacy(body.privacy, privacyDefaults(user)), at: now() };
+  const p = { id: uid('p'), author_id: user.id, tag: str(body.tag, 30), body: text, images: saveUserImages(user, imgs), poll, reactions: {}, base_reactions: {}, privacy: mergePrivacy(body.privacy, privacyDefaults(user)), at: now() };
   db.posts.unshift(p); save();
   return postPublic(p, user);
 });
@@ -2663,7 +2902,7 @@ POST('/chats/:id/messages', 'user', ({ user, params, body }) => {
   if (!text) throw bad('الرسالة فارغة');
   throttle('m' + user.id, 40, 60000);
   const m = { id: uid('m'), from: user.id, text, at: now(), read: [] };
-  c.messages.push(m); if (c.messages.length > 2000) c.messages.splice(0, c.messages.length - 2000);
+  c.messages.push(m); if (c.messages.length > CHAT_KEEP) c.messages.splice(0, c.messages.length - CHAT_KEEP);
   save();
   return { id: m.id, text, mine: true, created_at: rel(m.at), created_ts: m.at };
 });
@@ -2840,7 +3079,7 @@ POST('/groups/:id/messages', 'user', ({ user, params, body }) => {
   if (!text) throw bad('الرسالة فارغة');
   throttle('g' + user.id, 40, 60000);
   const m = { id: uid('gm'), s: user.id, t: text, at: now() };
-  g.messages.push(m); if (g.messages.length > 3000) g.messages.splice(0, g.messages.length - 3000);
+  g.messages.push(m); if (g.messages.length > GROUP_KEEP) g.messages.splice(0, g.messages.length - GROUP_KEEP);
   save();
   return { id: m.id, sender_id: user.id, sender: user.name, text, mine: true, at: m.at, time: rel(m.at) };
 });
@@ -2852,7 +3091,7 @@ POST('/groups/:id/messages', 'user', ({ user, params, body }) => {
 const REL_STATUSES = ['single', 'in_relationship', 'engaged', 'married', 'complicated', 'separated', 'widowed'];
 const PRIVACY_KEYS = ['details', 'friends_list', 'posts', 'comments', 'reactions', 'activity', 'story'];
 const EVENT_TYPES = ['session', 'watch', 'finish', 'comment', 'post', 'chat', 'group', 'follow', 'friend', 'other'];
-const ONLINE_MS = 100000; // «متصل الآن» = آخر نبضة أقل من 100 ثانية
+const ONLINE_MS = envInt('ONLINE_MS', 360000); // «متصل الآن» = آخر نبضة أقل من 6 دقائق (التطبيق يرسل كل 2–3 دقائق)
 
 const needVoice = (u) => { if (u && u.muted) throw forbidden('حسابك مكتوم حالياً ولا يمكنك الإرسال'); };
 
@@ -3015,7 +3254,7 @@ POST('/uploads', 'user', ({ user, files }) => {
   throttle(user.id + ':up', 20, 60000);
   const f = (files.file || files.image || files.images || [])[0];
   if (!f) throw bad('أرفق صورة في الحقل file');
-  const path_ = saveImage(f);
+  const path_ = saveUserImages(user, [f])[0]; save(); // save: لتسجيل الحصة اليومية في سجل العضو
   return { path: path_, url: absUrl(path_) };
 });
 /** POST /users/me/about: country, city, hometown, work, education, relationship, partner, birthday, gender, website, interests, cover_url, story_text, story_image, story_at */
@@ -3141,13 +3380,16 @@ const isOnline = (id) => { const s = seenOf(id); return !!s && now() - s.last_se
 POST('/activity/heartbeat', 'user', ({ user, body }) => {
   const t = now(); const platform = str(body.platform, 20).toLowerCase() || 'unknown';
   let s = db.activity.seen[user.id];
-  if (!s) s = db.activity.seen[user.id] = { first_seen: t, last_seen: t, sessions: 1, app_seconds: 0, platform };
+  let persist = false;
+  if (!s) { s = db.activity.seen[user.id] = { first_seen: t, last_seen: t, sessions: 1, app_seconds: 0, platform, saved: t }; persist = true; }
   else {
     const d = t - s.last_seen;
     if (d < ONLINE_MS) s.app_seconds += Math.round(d / 1000); else s.sessions += 1;
     s.last_seen = t; s.platform = platform;
+    // التحديث يبقى في الذاكرة دائماً، ولا يُكتب في القاعدة إلا كل HEARTBEAT_SAVE_MS (أو مع أي حفظ آخر)
+    if (!s.saved || t - s.saved > HEARTBEAT_SAVE_MS) { s.saved = t; persist = true; }
   }
-  lazySave();
+  if (persist) lazySave();
   return { ok: true };
 });
 /** POST /activity/events {type, text, ref} */
@@ -3156,7 +3398,7 @@ POST('/activity/events', 'user', ({ user, body }) => {
   const type = str(body.type, 20);
   const list = db.activity.events;
   list.push({ id: uid('ev'), user_id: user.id, at: now(), type: EVENT_TYPES.includes(type) ? type : 'other', text: str(body.text, 300), ref: str(body.ref, 100) });
-  if (list.length > 5000) list.splice(0, list.length - 5000);
+  if (list.length > EVENTS_KEEP) list.splice(0, list.length - EVENTS_KEEP);
   lazySave();
   return { ok: true };
 });
@@ -3184,7 +3426,7 @@ POST('/activity/download', 'user', ({ user, body }) => {
   // نفس الحلقة من نفس العضو خلال دقيقة = إعادة إرسال، لا تُسجَّل مرتين
   if (!(last && last.user_id === user.id && last.series_id === sid && last.episode_key === key && t - last.at < 60000)) {
     list.push({ user_id: user.id, series_id: sid, episode_key: key, at: t });
-    if (list.length > 20000) list.splice(0, list.length - 20000);
+    if (list.length > DOWNLOADS_KEEP) list.splice(0, list.length - DOWNLOADS_KEEP);
   }
   const s = db.activity.seen[user.id]; if (s) s.last_seen = t; // التحميل يعني أنه نشط الآن
   lazySave();
@@ -3219,6 +3461,7 @@ function userActivityStats() {
   return { total_users: total, online_now: online, active_24h: day, last_seen, server_now: t };
 }
 GET('/admin/stats', 'admin', async () => {
+  if (SERVERLESS && now() - lastActivityPrune > 86400000) track(pruneOldActivity({ apply: true, auto: true }));
   let eps = 0; for (const l of Object.values(db.episodes)) eps += l.length;
   return {
     series: db.series.length, episodes: eps, users: db.users.filter((u) => !u.system).length, posts: db.posts.length, comments: db.comments.length,
@@ -3233,7 +3476,19 @@ GET('/admin/stats', 'admin', async () => {
 const adminSeries = (s) => ({ ...seriesPublic(s), hidden: isHidden(s.id), featured: db.settings.featured.includes(s.id), base_rating: s.rating, rating_count: db.ratings[s.id] ? Object.keys(db.ratings[s.id]).length : 0 });
 GET('/admin/series', 'admin', ({ q }) => {
   const term = str(q.q, 100).toLowerCase();
-  return db.series.filter((s) => !term || s.title.toLowerCase().includes(term)).map(adminSeries);
+  let list = db.series.filter((s) => !term || s.title.toLowerCase().includes(term));
+  // ?since=<ms>: يعيد فقط الأعمال الجديدة أو التي أُضيفت لها حلقات منذ since (للتحقق الرخيص).
+  const sinceMs = parseInt(q.since, 10) || 0;
+  if (sinceMs) {
+    list = list.filter((s) => {
+      if ((s.created_at || 0) >= sinceMs) return true;
+      for (const e of db.episodes[s.id] || []) if (e.added_at && e.added_at >= sinceMs) return true;
+      return false;
+    });
+  }
+  const lim = parseInt(q.limit, 10);
+  if (lim > 0) list = list.slice(0, Math.min(lim, 500));
+  return list.map(adminSeries);
 });
 GET('/admin/series/:id', 'admin', ({ params }) => {
   const s = seriesById(params.id); if (!s) throw notFound('العمل غير موجود');
@@ -3294,7 +3549,17 @@ POST('/admin/series/:id/feature', 'admin', ({ params, body }) => {
 // ───────── الحلقات ─────────
 const adminEpisodes = (id) => sortEpisodes((db.episodes[id] || []).slice()).map((e) => ({ ...episodePublic(e), added_at: e.added_at }));
 const needSeries = (id) => { const s = seriesById(id); if (!s) throw notFound('العمل غير موجود'); return s; };
-GET('/admin/series/:id/episodes', 'admin', ({ params }) => { needSeries(params.id); return adminEpisodes(params.id); });
+GET('/admin/series/:id/episodes', 'admin', ({ params, q }) => {
+  needSeries(params.id);
+  // ?since=<ms>: يعيد فقط الحلقات المضافة منذ since (للتحقق بعد دفعة — بلا قراءة القائمة الكاملة).
+  // ?limit=<n>: حد أقصى. بلا وسائط: كل حلقات المسلسل كما قبل.
+  let list = adminEpisodes(params.id);
+  const sinceMs = parseInt(q.since, 10) || 0;
+  if (sinceMs) list = list.filter((e) => e.added_at && e.added_at >= sinceMs);
+  const lim = parseInt(q.limit, 10);
+  if (lim > 0) list = list.slice(0, Math.min(lim, 500));
+  return list;
+});
 POST('/admin/series/:id/episodes', 'admin', ({ params, body }) => {
   needSeries(params.id);
   const list = db.episodes[params.id] = db.episodes[params.id] || [];
@@ -3924,6 +4189,73 @@ POST('/admin/cleanup-uploads', 'admin', async () => {
   for (const f of await fileNames()) if (!used.has(f)) { fileDel(f); n++; }
   return { ok: true, deleted: n };
 });
+// ───────── تنظيف السجلات المتراكمة (لا يمسّ أي مسلسل أو حلقة أو صورة أو عضو) ─────────
+let lastActivityPrune = 0;
+/** يمسح أحداث وتحميلات النشاط الأقدم من N يوماً من الذاكرة وMongo وNeon. apply=false: عدّ فقط دون حذف. */
+async function pruneOldActivity(opts) {
+  const o = opts || {};
+  const apply = o.apply === true;
+  if (o.auto) lastActivityPrune = now();
+  const days = clamp(toInt(o.days, ACTIVITY_KEEP_DAYS), 3, 365);
+  const cutoff = now() - days * 86400000;
+  const out = { ok: true, apply, days, memory: {}, mongo: {}, neon: {} };
+  const old = (e) => (e.at || 0) < cutoff;
+  out.memory.events = db.activity.events.filter(old).length;
+  out.memory.downloads = db.activity.downloads.filter(old).length;
+  if (apply) { db.activity.events = db.activity.events.filter((e) => !old(e)); db.activity.downloads = db.activity.downloads.filter((e) => !old(e)); }
+  if (MONGO_ON) {
+    for (const coll of LOG_COLLS) {
+      try {
+        const c = await mongoColl(coll);
+        if (!c) { out.mongo[coll] = 'unavailable'; continue; }
+        const filter = { $or: [{ at: { $lt: cutoff } }, { _deleted: true }] };
+        out.mongo[coll] = apply ? (await c.deleteMany(filter)).deletedCount : await c.countDocuments(filter);
+      } catch (e) { out.mongo[coll] = 'error: ' + String(e.message).slice(0, 100); }
+    }
+  }
+  if (NEON_ON) {
+    try {
+      await neonEnsureTable();
+      for (const coll of LOG_COLLS) {
+        const where = `kind = $1 and (v = '{"_deleted":true}' or (case when (v::json->>'at') ~ '^[0-9]+$' then (v::json->>'at')::bigint end) < $2)`;
+        const q = apply
+          ? 'with d as (delete from sedhok_records where ' + where + ' returning 1) select count(*)::int as n from d'
+          : 'select count(*)::int as n from sedhok_records where ' + where;
+        const r = await pgQuery(q, [coll, cutoff]);
+        out.neon[coll] = Number((r.rows && r.rows[0] && r.rows[0].n) || 0);
+      }
+    } catch (e) { out.neon.error = String(e.message).slice(0, 150); }
+  }
+  return out;
+}
+/** يمسح سجلات «الحذف» (تومبستون) القديمة في Neon. لا يمسّ أبداً: series / episodes / files / users / settings / meta / merge_queue.
+ *  apply=false: عدّ فقط (جرّبه أولاً). */
+async function cleanupNeonTombstones(opts) {
+  if (!NEON_ON) throw bad('Neon غير مضبوطة في هذا الخادم');
+  const o = opts || {};
+  const apply = o.apply === true;
+  const days = clamp(toInt(o.days, 30), 7, 3650);
+  const cutoffSec = (now() - days * 86400000) / 1000;
+  await neonEnsureTable();
+  const where = `v = '{"_deleted":true}' and updated_at < to_timestamp($1) and kind not in ('series','episodes','files','users','settings','meta','merge_queue')`;
+  const q = apply
+    ? 'with d as (delete from sedhok_records where ' + where + ' returning kind) select kind, count(*)::int as n from d group by kind'
+    : 'select kind, count(*)::int as n from sedhok_records where ' + where + ' group by kind';
+  const r = await pgQuery(q, [cutoffSec]);
+  const by = {}; let total = 0;
+  for (const row of r.rows || []) { by[row.kind] = Number(row.n); total += Number(row.n); }
+  return { ok: true, apply, days, total, by_kind: by };
+}
+POST('/admin/prune-activity', 'admin', async ({ body }) => pruneOldActivity({ days: body.days, apply: bool(body.apply) }));
+POST('/admin/cleanup-tombstones', 'admin', async ({ body }) => cleanupNeonTombstones({ days: body.days, apply: bool(body.apply) }));
+/** يُشغَّل يومياً على الخادم الدائم (على Vercel يُستدعى تلقائياً مرة يومياً عند فتح لوحة الإحصاءات) */
+function startMaintenance() {
+  if (SERVERLESS) return;
+  const run = () => pruneOldActivity({ apply: true, auto: true }).catch((e) => console.error('⚠ تنظيف السجلات فشل:', String(e.message).slice(0, 150)));
+  const first = setTimeout(run, 5 * 60000); if (first.unref) first.unref();
+  const iv = setInterval(run, 24 * 3600000); if (iv.unref) iv.unref();
+}
+
 /** رفع صورة (غلاف/خبر/حلقة/صورة عضو): multipart بحقل file → {url, path} */
 POST('/admin/upload', 'admin', ({ files }) => {
   const f = (files.file || files.image || files.images || [])[0];
@@ -4529,7 +4861,7 @@ VIEWS.settings=function(m){
       h('button',{cls:'btn danger',on:{click:function(){confirmAct('حذف كل الأعمال والحلقات والأخبار والمنشورات والإشعارات؟',function(){guard(api('POST','/admin/clear',{}),'تم الحذف')})}}},'حذف كل المحتوى'),
       h('button',{cls:'btn danger',on:{click:function(){confirmAct('استبدال المحتوى ببيانات تجريبية؟',function(){guard(api('POST','/admin/reset-demo',{}),'تمت إعادة البيانات التجريبية')})}}},'إعادة البيانات التجريبية')),
     h('label',{},'استعادة من ملف نسخة احتياطية'),file,
-    h('div',{style:'margin-top:8px'},h('button',{cls:'btn',on:{click:function(){var f=file.files[0];if(!f)return toast('اختر ملفاً',true);var r=new FileReader();r.onload=function(){var j;try{j=JSON.parse(r.result)}catch(e){return toast('ملف غير صالح',true)}confirmAct('ستُستبدل البيانات الحالية. متابعة؟',function(){guard(api('POST','/admin/restore',j),'تمت الاستعادة')})};r.readAsText(f)}}},'استعادة'),h('button',{cls:'btn pri',on:{click:function(){var f=file.files[0];if(!f)return toast('اختر ملفاً',true);var r=new FileReader();r.onload=function(){var j;try{j=JSON.parse(r.result)}catch(e){return toast('ملف غير صالح',true)}confirmAct('سيُبذر محتوى الملف إلى Mongo. متابعة؟',function(){guard(api('POST','/admin/seed-mongo',j)).then(function(r){if(r&&r.totals)toast('تم البذر: '+Object.keys(r.totals).map(function(k){return k+' '+r.totals[k]}).join('، '))})})};r.readAsText(f)}}},'بذر Mongo'))));
+    h('div',{style:'margin-top:8px'},h('button',{cls:'btn',on:{click:function(){var f=file.files[0];if(!f)return toast('اختر ملفاً',true);var r=new FileReader();r.onload=function(){var j;try{j=JSON.parse(r.result)}catch(e){return toast('ملف غير صالح',true)}confirmAct('ستُستبدل البيانات الحالية. متابعة؟',function(){guard(api('POST','/admin/restore',j),'تمت الاستعادة')})};r.readAsText(f)}}},'استعادة'),h('button',{cls:'btn pri',on:{click:function(){var f=file.files[0];if(!f)return toast('اختر ملفاً',true);var r=new FileReader();r.onload=function(){var j;try{j=JSON.parse(r.result)}catch(e){return toast('ملف غير صالح',true)}guard(api('POST','/admin/seed-mongo',j)).then(function(r){if(r&&r.totals)toast('تم البذر: '+Object.keys(r.totals).map(function(k){return k+' '+r.totals[k]}).join('، '))})};r.readAsText(f)}}},'بذر Mongo'))));
 };
 render();
 })();
@@ -4715,7 +5047,7 @@ module.exports._dual = {
 
 if (require.main === module) {
   if (SERVERLESS && !PG) console.warn('⚠ بيئة Serverless بدون DATABASE_URL: ستضيع البيانات. اضبط DATABASE_URL (Neon).');
-  boot().then(() => server.listen(PORT, HOST, banner)).catch((e) => { console.error('✖', e.message); process.exit(1); });
+  boot().then(() => { server.listen(PORT, HOST, banner); startMaintenance(); }).catch((e) => { console.error('✖', e.message); process.exit(1); });
 } else if (!PG) {
   console.warn('⚠ يعمل كدالة Serverless بدون DATABASE_URL: البيانات مؤقتة وستضيع. اضبط DATABASE_URL (Neon).');
 }
