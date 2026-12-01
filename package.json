@@ -2,8 +2,15 @@
   "name": "sedhok-server",
   "version": "1.0.0",
   "private": true,
-  "description": "Sedhok API server (single file, zero dependencies)",
+  "description": "Sedhok API server (dual database: MongoDB Atlas primary + Neon backup)",
   "main": "server.js",
-  "scripts": { "start": "node server.js" },
-  "engines": { "node": ">=18" }
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "mongodb": "^6.0.0"
+  }
 }
