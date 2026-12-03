@@ -24,6 +24,7 @@
    ONLINE_MS=360000           مدة «متصل الآن» بعد آخر نبضة (يجب أن تكون أكبر من فاصل نبضات التطبيق)
    ACTIVITY_KEEP_DAYS=14      مدة الاحتفاظ بسجلات الأحداث والتحميلات (لا علاقة لها بالمسلسلات/الحلقات/الصور)
    USER_UPLOAD_MAX_KB=1024    أقصى حجم لصورة يرفعها مستخدم عادي (الأدمن يبقى بحدّ MAX_UPLOAD_MB)
+   USER_ANIM_MAX_KB=3072      أقصى حجم لصورة متحركة (GIF / WebP متحرك) للصورة الشخصية والغلاف
    USER_UPLOADS_PER_DAY=30    USER_UPLOAD_MB_PER_DAY=12   حصة الرفع اليومية لكل مستخدم
    TRUST_PROXY_HOPS=          عدد البروكسيات الموثوقة أمام الخادم (يُكتشف تلقائياً؛ 2 إن وُجد Cloudflare أمام Railway مثلاً)
    MAX_UPLOAD_MB=8     CORS_ORIGIN=*     ALLOW_REGISTER=1
@@ -61,11 +62,12 @@
                       POST .../comments/:cid/like
   [5]  الأخبار والإشعارات: GET /news  /news/:id  /notifications
   [6]  المكتبة:       GET /library   POST /library/{sync,lists,lists/:id/items}
-  [7]  المنشورات:     GET|POST /posts   POST /posts/:id/{react,vote}   GET|POST /posts/:id/comments
+  [7]  المنشورات:     GET|POST /posts   POST /posts/:id/{react,vote}   GET /posts/:id/reactions   GET|POST /posts/:id/comments
   [8]  المحادثات:     GET|POST /chats   GET|POST /chats/:id/messages
   [9]  المجموعات:     /groups ... (إنشاء/انضمام/أدوار/رسائل)
   [11] التواصل:       POST /auth/facebook   GET|POST /users/me/{privacy,about}   /friends/*   /users/:id/{friends,followers,following,follow,unfollow}
                       POST /posts/:id/{edit,delete}  /posts|series/.../comments/:cid/{react,edit,delete}   POST /activity/{heartbeat,events,download}  /watch/progress
+  [13] الحظر:        POST /users/:id/{block,unblock}   GET /users/me/blocks   (الحظر يفكّ الصداقة/المتابعة ويخفي المنشورات والتعليقات ويمنع المراسلة)
   [12] الإبلاغ:       POST /posts/:id/report  /users/:id/report   +  GET /admin/reports[/:id]  POST /admin/reports/:id/{resolve,dismiss}  DELETE /admin/reports/:id
   [10] الأدمن:        POST /admin/login  +  /admin/* (أعمال، حلقات، رئيسية، أخبار، منشورات،
                       تعليقات، أعضاء، إشعارات، مجموعات، إعدادات، نسخ احتياطي، رفع صور)  +  GET /admin (اللوحة)
@@ -118,6 +120,7 @@ const GROUP_KEEP = 500;      // رسائل المجموعة المحفوظة (ك
 const EVENTS_KEEP = 1000;    // أحداث النشاط في الذاكرة (كانت 5000)
 const DOWNLOADS_KEEP = 3000; // سجل التحميلات في الذاكرة (كانت 20000)
 const USER_UPLOAD_MAX = Math.max(50, envInt('USER_UPLOAD_MAX_KB', 1024)) * 1024; // صور المستخدمين ≤ 1MB
+const USER_ANIM_MAX = Math.max(USER_UPLOAD_MAX, envInt('USER_ANIM_MAX_KB', 3072) * 1024); // الصور المتحركة (GIF / WebP متحرك) ≤ 3MB — الصورة الشخصية والغلاف
 const USER_UPLOADS_PER_DAY = envInt('USER_UPLOADS_PER_DAY', 30);
 const USER_UPLOAD_BYTES_PER_DAY = Math.max(1, parseFloat(ENV.USER_UPLOAD_MB_PER_DAY || '12')) * 1048576;
 const TRUST_PROXY_HOPS = ENV.TRUST_PROXY_HOPS !== undefined && ENV.TRUST_PROXY_HOPS !== '' ? Math.max(0, envInt('TRUST_PROXY_HOPS', 0)) : null;
@@ -244,7 +247,7 @@ const DEFAULT_TYPES = ['مسلسل عربي', 'مسلسل تركي', 'مسلسل
 const DEFAULT_GENRES = ['دراما', 'إثارة', 'تاريخي', 'رومانسي', 'انتقام', 'غموض', 'جريمة', 'خيال علمي', 'أكشن', 'كوميديا', 'عائلي', 'فانتازيا', 'رعب', 'مغامرات'];
 const DEFAULT_COUNTRIES = ['السعودية', 'مصر', 'لبنان', 'سوريا', 'الكويت', 'الإمارات', 'تركيا', 'الولايات المتحدة', 'المملكة المتحدة', 'كوريا الجنوبية', 'اليابان', 'فرنسا'];
 const QUALITY_OPTIONS = ['144p', '320p', '720p', '1080p'];
-const STATUS_OPTIONS = ['مستمر', 'مكتمل', 'متوقف'];
+const STATUS_OPTIONS = ['مستمر', 'مكتمل', 'متوقف', 'سيعرض قريباً'];
 const HOME_SECTIONS = {
   hero: 'الهيرو (الأعمال المميّزة)', moods: 'شرائح التصنيفات', continue: 'أكمل المشاهدة', top10: 'أفضل 10',
   types: 'صفوف الأنواع', discover: 'بانر الاكتشاف', suggestions: 'اقتراحات لك', latest: 'أحدث الحلقات', genres: 'صفوف التصنيفات',
@@ -1657,12 +1660,38 @@ const userById = (id) => db.users.find((u) => u.id === id);
 const YELLOW_WATCH_SECS = 100 * 3600;
 const VERIFY_MIN_WATCH_SECS = 3600;   // ساعة مشاهدة على الأقل لطلب الأزرق
 const VERIFY_MIN_ACCOUNT_DAYS = 7;
-function watchSecsOf(u) {
-  if (u.watch_secs === undefined) {
-    let n = 0; const lib = db.libraries && db.libraries[u.id];
-    if (lib) for (const v of Object.values(lib.reading_seconds || {})) n += toInt(v, 0);
-    u.watch_secs = n;
+// ───────── مجاميع المشاهدة (مصدرها السيرفر) ─────────
+// chapters_read و reading_seconds في GET /users/:id يحسبهما السيرفر من:
+//   1) POST /watch/progress  ← المصدر الأساسي: u.wstats = { secs:{سلسلة:ثوانٍ}, done:{سلسلة:[مفاتيح الحلقات المكتملة]} }
+//      (الثواني = فرق موضع التشغيل بين نداءين، محدود بالزمن الفعلي المنقضي؛ الحلقة المكتملة = 92% فأكثر كما في التطبيق).
+//   2) POST /library/sync  ← احتياطي/توافق مع النسخ القديمة (اتحاد الحلقات، وأكبر قيمة للثواني لكل مسلسل).
+// WATCH_TRUST_SYNC=0 يلغي المصدر (2) كلياً فلا يعتمد الرقم على ما يرسله الهاتف.
+const WATCH_TRUST_SYNC = ENV.WATCH_TRUST_SYNC !== '0';
+const WATCH_DONE_RATIO = 0.92;           // نفس عتبة saveWatch في التطبيق
+const WATCH_FIRST_CREDIT_MS = 30000;     // أقصى رصيد لأول نداء عن حلقة (قد يكون استئنافاً من منتصفها)
+const WATCH_MAX_CREDIT_MS = 300000;      // أقصى رصيد لنداء واحد
+const WATCH_DONE_KEEP = 5000;            // أقصى حلقات مكتملة محفوظة لكل مسلسل
+const n0 = (v) => { const n = Math.floor(Number(v)); return Number.isFinite(n) && n > 0 ? n : 0; };
+function wstatsOf(u) {
+  if (!u.wstats || typeof u.wstats !== 'object') u.wstats = {};
+  if (!isObj(u.wstats.secs)) u.wstats.secs = {};
+  if (!isObj(u.wstats.done)) u.wstats.done = {};
+  return u.wstats;
+}
+/** {chapters, secs}: عدد الحلقات المشاهَدة (بلا تكرار) وإجمالي ثواني المشاهدة، للعضو u */
+function activityTotals(u) {
+  const lib = (WATCH_TRUST_SYNC && db.libraries && db.libraries[u.id]) || {};
+  const ws = u.wstats || {}; const wsecs = ws.secs || {}; const wdone = ws.done || {};
+  const lsecs = lib.reading_seconds || {}; const lread = lib.read_chapters || {};
+  let chapters = 0; let secs = 0;
+  for (const sid of new Set([...Object.keys(wsecs), ...Object.keys(wdone), ...Object.keys(lsecs), ...Object.keys(lread)])) {
+    secs += Math.max(n0(wsecs[sid]), n0(lsecs[sid]));
+    chapters += new Set([...(Array.isArray(wdone[sid]) ? wdone[sid] : []), ...(Array.isArray(lread[sid]) ? lread[sid] : [])]).size;
   }
+  return { chapters, secs };
+}
+function watchSecsOf(u) {
+  if (u.watch_secs === undefined) u.watch_secs = activityTotals(u).secs;
   return u.watch_secs;
 }
 /** العلامة الفعلية: البنفسجي يمنحه الأدمن فقط ويتقدّم، ثم الأصفر تلقائياً عند 100 ساعة، ثم المخزَّنة */
@@ -1732,6 +1761,8 @@ function episodePublic(e) {
     doodstream_url: e.doodstream_url || '',
     player_urls: e.player_urls || {},
     download_urls: e.download_urls || {},
+    intro_start: e.intro_start || 0,
+    intro_end: e.intro_end || 0,
   };
 }
 
@@ -1798,6 +1829,12 @@ function normDownloadUrls(raw, prev) {
   }
   return out;
 }
+/** توقيت مقدمة الحلقة بالثواني. غياب الحقلين في التحديث الجزئي يُبقي السابق؛ نهاية ≤ بداية = بلا مقدمة (0,0). */
+function normIntro(b, prev) {
+  const sec = (k) => clamp(toInt(b[k] !== undefined ? b[k] : (prev && prev[k]) || 0, 0), 0, 86400);
+  const start = sec('intro_start'); const end = sec('intro_end');
+  return end > start ? { intro_start: start, intro_end: end } : { intro_start: 0, intro_end: 0 };
+}
 function normEpisode(b, prev) {
   const number = toInt(b.number ?? b.episode ?? (prev && prev.number), 0);
   const season = toInt(b.season ?? (prev && prev.season), 1) || 1;
@@ -1827,6 +1864,7 @@ function normEpisode(b, prev) {
     date: str(b.date ?? (prev ? prev.date : ''), 40) || dateLabel(now()),
     is_new: b.is_new !== undefined || b.new !== undefined ? bool(b.is_new ?? b.new) : (prev ? !!prev.is_new : true),
     sources, subtitles, player_url: player, doodstream_url: dood, player_urls: playerUrls, download_urls: downloadUrls,
+    ...normIntro(b, prev),
     added_at: prev && prev.added_at ? prev.added_at : now(),
   };
 }
@@ -2015,6 +2053,13 @@ const IMG_TYPES = {
 };
 /** يحفظ صورة مرفوعة (بعد فحص محتواها الحقيقي) ويعيد مسارها /uploads/xxx */
 const fmtSize = (n) => (n >= 1048576 ? (Math.round(n / 104857.6) / 10) + ' ميغابايت' : Math.round(n / 1024) + ' كيلوبايت');
+/** هل الملف صورة متحركة؟ (GIF أو WebP متحرك: VP8X مع علم الحركة) */
+function isAnimatedImage(b) {
+  if (!b || b.length < 21) return false;
+  if (b.subarray(0, 3).toString() === 'GIF') return true;
+  return b.subarray(0, 4).toString() === 'RIFF' && b.subarray(8, 12).toString() === 'WEBP' && b.subarray(12, 16).toString() === 'VP8X' && (b[20] & 0x02) === 0x02;
+}
+const userMax = (f) => (f && f.data && isAnimatedImage(f.data) ? USER_ANIM_MAX : USER_UPLOAD_MAX);
 function checkImage(file, max) {
   if (!file || !file.data || !file.data.length) throw bad('ملف فارغ');
   if (file.data.length > max) throw new HttpError(413, 'الصورة أكبر من ' + fmtSize(max) + '، صغّرها ثم أعد المحاولة');
@@ -2033,12 +2078,12 @@ function saveImage(file) { return storeImage(file, MAX_UPLOAD); }
 /** رفع المستخدم العادي: سقف حجم أصغر + حصة يومية (تُسجَّل في سجل العضو فتصمد عبر نسخ Vercel). يتحقق من الكل قبل حفظ أي ملف. */
 function saveUserImages(user, list) {
   const files = (list || []).filter(Boolean);
-  files.forEach((f) => checkImage(f, USER_UPLOAD_MAX));
+  files.forEach((f) => checkImage(f, userMax(f)));
   const day = new Date().toISOString().slice(0, 10);
   const q = user.upl && user.upl.d === day ? user.upl : { d: day, n: 0, b: 0 };
   const n = q.n + files.length; const b = q.b + files.reduce((a, f) => a + f.data.length, 0);
   if (n > USER_UPLOADS_PER_DAY || b > USER_UPLOAD_BYTES_PER_DAY) throw new HttpError(429, 'وصلت للحد اليومي لرفع الصور، حاول غداً');
-  const paths = files.map((f) => storeImage(f, USER_UPLOAD_MAX));
+  const paths = files.map((f) => storeImage(f, userMax(f)));
   user.upl = { d: day, n, b };
   return paths;
 }
@@ -2305,28 +2350,60 @@ GET('/users/:id', 'optional', ({ params, user }) => {
   const u = userById(params.id);
   if (!u || u.deleted) throw notFound('المستخدم غير موجود');
   const viewer = user || null; const vid = viewer ? viewer.id : '';
+  if (vid && hasBlocked(u.id, vid)) throw notFound('المستخدم غير موجود');
+  if (vid && hasBlocked(vid, u.id)) {
+    // أنا حاظره: بطاقة مختصرة فقط مع blocked:true
+    return { ...userPublic(u), blocked: true, relation: 'none', following: false, posts: [], recommendations: [], friends_preview: [],
+      extras: {}, privacy: privacyOf(u), friends_count: 0, followers_count: 0, following_count: 0, mutual_friends: 0 };
+  }
   const relation = relationOf(vid, u.id); const pr = privacyOf(u);
-  const allow = (k) => audienceAllows(pr[k], relation);
+  // حساب خاص: يرى كل شيء صاحبه وأصدقاؤه فقط؛ غيرهم يرون الاسم والصورة والغلاف
+  const locked = pr.private_account && relation !== 'self' && relation !== 'friends';
+  const allow = (k) => !locked && audienceAllows(pr[k], relation);
   let chapters = 0; let secs = 0; let recs = [];
+  let savedN = 0; let listsN = 0; let ratingsN = 0; let commentsN = 0; const taste = {};
   if (allow('activity')) {
     const lib = db.libraries[u.id] || {};
-    for (const v of Object.values(lib.read_chapters || {})) chapters += Array.isArray(v) ? v.length : 0;
-    for (const v of Object.values(lib.reading_seconds || {})) secs += toInt(v, 0);
+    const tot = activityTotals(u); chapters = tot.chapters; secs = tot.secs;
     recs = (Array.isArray(lib.recommended) ? lib.recommended : Object.keys(lib.recommended || {}))
       .map((id) => seriesById(String(id))).filter((s) => s && !isHidden(s.id)).map((s) => ({ series: seriesPublic(s), note: '' }));
+    // إحصاءات البروفايل العام الجديد: محفوظ / قوائم عامة / تقييمات / تعليقات / ذوق المشاهدة
+    const followed = (lib.followed || []).filter((sid) => { const s = seriesById(String(sid)); return s && !isHidden(s.id); });
+    savedN = followed.length;
+    listsN = (lib.lists || []).filter((l) => l.is_public || relation === 'self').length;
+    const ratedIds = [];
+    for (const [sid, m] of Object.entries(db.ratings || {})) if (m && m[u.id] !== undefined) ratedIds.push(sid);
+    ratingsN = ratedIds.length;
+    commentsN = db.comments.filter((c) => c.user_id === u.id).length;
+    const weight = {}; // وزن كل عمل: متابَع=1، قُيّم=1، شوهدت حلقاته=1، موصى به=2
+    const bump = (sid, w) => { weight[sid] = (weight[sid] || 0) + w; };
+    followed.forEach((sid) => bump(String(sid), 1));
+    ratedIds.forEach((sid) => bump(sid, 1));
+    Object.keys(lib.read_chapters || {}).forEach((sid) => bump(sid, 1));
+    recs.forEach((r) => bump(r.series.id, 2));
+    const gen = {};
+    for (const [sid, w] of Object.entries(weight)) {
+      const s = seriesById(sid); if (!s || isHidden(s.id)) continue;
+      for (const g of (s.genres || [])) gen[g] = (gen[g] || 0) + w;
+    }
+    const top = Math.max(0, ...Object.values(gen));
+    if (top > 0) Object.entries(gen).sort((a, b) => b[1] - a[1]).slice(0, 8).forEach(([g, n]) => { taste[g] = Math.round((n / top) * 100); });
   }
+  // معرّف @ للعرض: الاسم اللاتيني إن وُجد وإلا user + آخر 5 من المعرّف (لا يكشف البريد)
+  const handle = (String(u.handle || '').replace(/^@/, '') || (String(u.name || '').toLowerCase().replace(/[^a-z0-9_]/g, '').slice(0, 14) || 'user') + String(u.id).replace(/[^a-z0-9]/gi, '').slice(-5)).toLowerCase();
   const ex = extrasOf(u); const showAbout = allow('details'); const showStory = allow('story');
   const extras = {
     ...(showAbout ? ex : { country: '', city: '', hometown: '', work: '', education: '', relationship: '', partner: '', birthday: '', gender: '', website: '', interests: [] }),
-    cover_url: ex.cover_url, joined_at: ex.joined_at,
+    cover_url: ex.cover_url, joined_at: locked ? 0 : ex.joined_at,
     story_text: showStory ? ex.story_text : '', story_image: showStory ? ex.story_image : '', story_at: showStory ? ex.story_at : 0,
   };
-  const fr = friendIds(u.id).map(liveUser).filter(Boolean);
+  const fr = uniq(friendIds(u.id)).map(liveUser).filter(Boolean);
   return {
-    ...userPublic(u), chapters_read: chapters, reading_seconds: secs, recommendations: recs,
-    posts: u.banned ? [] : db.posts.filter((p) => p.author_id === u.id && canPost(p, viewer, 'view')).sort((a, b) => b.at - a.at).slice(0, 30).map((p) => postPublic(p, viewer)),
+    ...userPublic(u), ...(locked ? { bio: '' } : {}), locked, is_private: pr.private_account, blocked: false, handle, chapters_read: chapters, reading_seconds: secs, recommendations: recs,
+    saved_count: savedN, lists_count: listsN, ratings_count: ratingsN, comments_count: commentsN, taste,
+    posts: u.banned || locked ? [] : db.posts.filter((p) => p.author_id === u.id && canPost(p, viewer, 'view')).sort((a, b) => b.at - a.at).slice(0, 30).map((p) => postPublic(p, viewer)),
     extras, privacy: pr, relation, following: !!vid && db.follows.some((f) => f.from === vid && f.to === u.id),
-    friends_count: fr.length, followers_count: followerIds(u.id).length, following_count: followingIds(u.id).length,
+    friends_count: fr.length, followers_count: liveCount(followerIds(u.id)), following_count: liveCount(followingIds(u.id)),
     mutual_friends: vid && relation !== 'self' ? mutualCount(vid, u.id) : 0,
     friends_preview: allow('friends_list') ? fr.slice(0, 6).map((x) => personPublic(x, vid)) : [],
   };
@@ -2510,7 +2587,7 @@ function commentPublic(c, viewer) {
 const commentsOf = (scope, ref, ep) => db.comments.filter((c) => c.scope === scope && c.ref === ref && (c.ep || null) === (ep || null));
 function listComments(scope, ref, ep, viewer, q) {
   const limit = clamp(toInt(q.limit, 300), 1, 500);
-  return commentsOf(scope, ref, ep).sort((a, b) => b.at - a.at).slice(0, limit).map((c) => commentPublic(c, viewer));
+  return commentsOf(scope, ref, ep).filter((c) => !(viewer && blockedEither(viewer.id, c.user_id))).sort((a, b) => b.at - a.at).slice(0, limit).map((c) => commentPublic(c, viewer));
 }
 function addComment(scope, ref, ep, user, body) {
   const text = str(body.text, 2000);
@@ -2693,18 +2770,27 @@ POST('/library/sync', 'user', ({ user, body }) => {
   const lib = getLibrary(user.id);
   if (Array.isArray(body.followed_series)) lib.followed = uniq(body.followed_series.map((x) => str(x, 60)).filter(Boolean)).slice(0, 2000);
   if (isObj(body.read_chapters)) {
-    lib.read_chapters = {};
-    for (const [k, v] of Object.entries(body.read_chapters).slice(0, 2000)) if (Array.isArray(v)) lib.read_chapters[str(k, 60)] = v.map((n) => toInt(n)).slice(0, 5000);
+    // دمج (اتحاد) لا استبدال: جهاز جديد/نظيف لا يمسح ما سجّله السيرفر
+    if (!isObj(lib.read_chapters)) lib.read_chapters = {};
+    for (const [k, v] of Object.entries(body.read_chapters).slice(0, 2000)) {
+      if (!Array.isArray(v)) continue;
+      const sid = str(k, 60); const old = Array.isArray(lib.read_chapters[sid]) ? lib.read_chapters[sid] : [];
+      lib.read_chapters[sid] = uniq([...old, ...v.map((n) => toInt(n))]).slice(0, 5000);
+    }
   }
   if (isObj(body.progress)) {
     lib.progress = {};
     for (const [k, v] of Object.entries(body.progress).slice(0, 2000)) if (isObj(v)) lib.progress[str(k, 60)] = { c: toInt(v.c, 1), p: toInt(v.p, 1), t: toInt(v.t, 1) };
   }
   if (isObj(body.reading_seconds)) {
-    lib.reading_seconds = {};
-    for (const [k, v] of Object.entries(body.reading_seconds).slice(0, 2000)) lib.reading_seconds[str(k, 60)] = Math.max(0, toInt(v));
-    user.watch_secs = Object.values(lib.reading_seconds).reduce((a, v) => a + toInt(v, 0), 0); // يغذّي الأصفر (100 ساعة)
+    // أكبر قيمة لكل مسلسل (لا تنقص أبداً بسبب جهاز جديد)
+    if (!isObj(lib.reading_seconds)) lib.reading_seconds = {};
+    for (const [k, v] of Object.entries(body.reading_seconds).slice(0, 2000)) {
+      const sid = str(k, 60);
+      lib.reading_seconds[sid] = Math.max(toInt(lib.reading_seconds[sid], 0), Math.max(0, toInt(v)));
+    }
   }
+  if (isObj(body.reading_seconds) || isObj(body.read_chapters)) user.watch_secs = activityTotals(user).secs; // يغذّي الأصفر (100 ساعة)
   if (Array.isArray(body.recommended)) lib.recommended = uniq(body.recommended.map((x) => str(x, 60)).filter(Boolean)).slice(0, 200);
   save();
   return { ok: true };
@@ -2775,6 +2861,7 @@ function findPost(id, viewer) {
 GET('/posts', 'optional', ({ user, q }) => {
   const page = Math.max(1, toInt(q.page, 1)); const limit = clamp(toInt(q.limit, 50), 1, 100);
   let l = db.posts.filter((p) => postVisible(p) && canPost(p, user, 'view'));
+  if (user) l = l.filter((p) => !blockedEither(user.id, p.author_id));
   if (q.tag) l = l.filter((p) => p.tag === q.tag);
   if (q.user_id) l = l.filter((p) => p.author_id === q.user_id);
   return l.sort((a, b) => b.at - a.at).slice((page - 1) * limit, page * limit).map((p) => postPublic(p, user));
@@ -2820,6 +2907,25 @@ POST('/posts/:id/react', 'user', ({ user, params, body }) => {
   save();
   const o = postPublic(p, user);
   return { ok: true, reactions: o.reactions, my_reaction: o.my_reaction };
+});
+/** GET /posts/:id/reactions → {reactions:[{id,name,badge,avatar_url,bio,mutual,reaction}], total}
+ *  من تفاعل مع المنشور: متاح لأي شخص يحق له رؤية المنشور (الزائر أيضاً). يستثني المحذوفين ومن بينه وبين السائل حظر.
+ *  الترتيب: أنا أولاً، ثم أصدقائي، ثم البقية من الأحدث. (base_reactions أرقام تجريبية بلا هويات فلا تظهر هنا) */
+GET('/posts/:id/reactions', 'optional', ({ params, user }) => {
+  const p = findPost(params.id, user || null);
+  const vid = user ? user.id : '';
+  const mine = [], friends = [], others = [];
+  for (const [uid_, r] of Object.entries(p.reactions || {}).reverse()) {
+    if (!REACTIONS.includes(r)) continue;
+    const u = liveUser(uid_);
+    if (!u || (vid && blockedEither(vid, u.id))) continue;
+    const row = { ...personPublic(u, vid), reaction: r };
+    if (vid && u.id === vid) mine.push(row);
+    else if (vid && areFriends(vid, u.id)) friends.push(row);
+    else others.push(row);
+  }
+  const list = [...mine, ...friends, ...others];
+  return { reactions: list, total: list.length };
 });
 POST('/posts/:id/vote', 'user', ({ user, params, body }) => {
   needActive({ user });
@@ -2884,6 +2990,7 @@ POST('/chats', 'user', ({ user, body }) => {
   needActive({ user });
   const other = userById(str(body.user_id, 60));
   if (!other || other.id === user.id || other.deleted) throw bad('مستخدم غير صالح');
+  if (blockedEither(user.id, other.id)) throw forbidden('لا يمكن مراسلة هذا المستخدم');
   let c = chatFor(user.id, other.id);
   if (!c) { c = { id: uid('ch'), members: [user.id, other.id], messages: [], at: now() }; db.chats.push(c); save(); }
   return chatPublic(c, user.id);
@@ -2898,6 +3005,7 @@ GET('/chats/:id/messages', 'user', ({ user, params }) => {
 POST('/chats/:id/messages', 'user', ({ user, params, body }) => {
   needActive({ user }); needVoice(user);
   const c = chatMine(user, params.id);
+  if (c.members.some((m) => m !== user.id && blockedEither(user.id, m))) throw forbidden('لا يمكن مراسلة هذا المستخدم');
   const text = str(body.text, 2000);
   if (!text) throw bad('الرسالة فارغة');
   throttle('m' + user.id, 40, 60000);
@@ -3119,6 +3227,7 @@ function privacyOf(u) {
   for (const k of PRIVACY_KEYS) o[k] = audience(p[k]);
   o.allow_requests = p.allow_requests !== false;
   o.allow_follow = p.allow_follow !== false;
+  o.private_account = p.private_account === true;   // حساب خاص: غير الأصدقاء يرون الصورة والغلاف والاسم فقط
   return o;
 }
 function audienceAllows(aud, relation) {
@@ -3147,7 +3256,9 @@ const areFriends = (a, b) => db.friendships.some((f) => (f.a === a && f.b === b)
 const friendIds = (id) => db.friendships.filter((f) => f.a === id || f.b === id).map((f) => (f.a === id ? f.b : f.a)).filter((x) => { const u = userById(x); return u && !u.deleted; });
 const followerIds = (id) => db.follows.filter((f) => f.to === id).map((f) => f.from);
 const followingIds = (id) => db.follows.filter((f) => f.from === id).map((f) => f.to);
-function mutualCount(a, b) { const fa = new Set(friendIds(a)); return friendIds(b).filter((x) => fa.has(x)).length; }
+/** عدد المعرّفات الفريدة لأعضاء حقيقيين (غير محذوفين ولا محظورين من الإدارة) — نفس ما تعرضه القوائم */
+const liveCount = (ids) => uniq(ids).filter((x) => liveUser(x)).length;
+function mutualCount(a, b) { const fa = new Set(friendIds(a)); return uniq(friendIds(b)).filter((x) => fa.has(x) && liveUser(x)).length; }
 /** none | friends | request_sent | request_received | self */
 function relationOf(viewerId, targetId) {
   if (!viewerId) return 'none';
@@ -3163,16 +3274,28 @@ function personPublic(u, viewerId) {
     mutual: viewerId && viewerId !== u.id ? mutualCount(viewerId, u.id) : 0,
   };
 }
-const peopleList = (ids, viewer) => uniq(ids).map(liveUser).filter(Boolean).map((u) => personPublic(u, viewer ? viewer.id : ''));
+/** قائمة أشخاص: تستبعد المحذوف، وأي عضو بينه وبين السائل حظر (من أي طرف) */
+const peopleList = (ids, viewer) => uniq(ids).map(liveUser).filter((u) => u && !(viewer && blockedEither(viewer.id, u.id))).map((u) => personPublic(u, viewer ? viewer.id : ''));
+// ───────── حظر الأعضاء (يُخزَّن في user.blocked = [معرّفات]) ─────────
+const blockedIds = (id) => { const u = userById(id); return u && Array.isArray(u.blocked) ? u.blocked : []; };
+const hasBlocked = (a, b) => !!a && !!b && blockedIds(a).includes(b);
+const blockedEither = (a, b) => hasBlocked(a, b) || hasBlocked(b, a);
 function otherUser(id, me) {
   const u = userById(str(id, 60));
   if (!u || u.deleted || u.id === me.id) throw bad('مستخدم غير صالح');
+  if (blockedEither(me.id, u.id)) throw forbidden(hasBlocked(me.id, u.id) ? 'لقد حظرت هذا المستخدم. ألغِ الحظر أولاً.' : 'لا يمكن التفاعل مع هذا المستخدم');
   return u;
 }
 function listTarget(id, viewer) {
   const t = id === 'me' && viewer ? userById(viewer.id) : userById(id);
   if (!t || t.deleted) throw notFound('المستخدم غير موجود');
-  if (!audienceAllows(privacyOf(t).friends_list, relationOf(viewer ? viewer.id : '', t.id))) throw forbidden('هذه القائمة خاصة');
+  if (viewer && viewer.id !== t.id) {
+    if (hasBlocked(t.id, viewer.id)) throw notFound('المستخدم غير موجود');   // نفس سلوك GET /users/:id
+    if (hasBlocked(viewer.id, t.id)) throw forbidden('لقد حظرت هذا المستخدم');
+  }
+  const lrel = relationOf(viewer ? viewer.id : '', t.id);
+  if (privacyOf(t).private_account && lrel !== 'self' && lrel !== 'friends') throw forbidden('هذا الحساب خاص');
+  if (!audienceAllows(privacyOf(t).friends_list, lrel)) throw forbidden('هذه القائمة خاصة');
   return t;
 }
 
@@ -3245,6 +3368,8 @@ POST('/users/me/privacy', 'user', ({ user, body }) => {
   const cur = privacyOf(user);
   for (const k of PRIVACY_KEYS) if (src[k] !== undefined) cur[k] = audience(src[k], cur[k]);
   for (const k of ['allow_requests', 'allow_follow']) if (src[k] !== undefined) cur[k] = bool(src[k], true);
+  if (src.private_account !== undefined) cur.private_account = bool(src.private_account, false);
+  else if (src.is_private !== undefined) cur.private_account = bool(src.is_private, false);
   user.privacy = cur; save();
   return { ok: true, privacy: cur };
 });
@@ -3326,12 +3451,43 @@ GET('/friends/suggestions', 'user', ({ user }) => {
   const mine = new Set(friendIds(user.id));
   const blocked = new Set([user.id, ...mine]);
   for (const r of db.friend_requests) { if (r.from === user.id) blocked.add(r.to); if (r.to === user.id) blocked.add(r.from); }
+  for (const u of db.users) if (blockedEither(user.id, u.id)) blocked.add(u.id);
   const score = new Map();
   for (const f of mine) for (const x of friendIds(f)) if (!blocked.has(x)) score.set(x, (score.get(x) || 0) + 1);
   return db.users.filter((u) => liveUser(u.id) && !u.system && !blocked.has(u.id) && privacyOf(u).allow_requests)
     .sort((a, b) => (score.get(b.id) || 0) - (score.get(a.id) || 0) || (b.created_at || 0) - (a.created_at || 0))
     .slice(0, 30).map((u) => personPublic(u, user.id));
 });
+
+// ───────── الحظر ─────────
+/** POST /users/:id/block → يحظر العضو ويفكّ الصداقة والمتابعة وطلبات الصداقة بين الطرفين */
+POST('/users/:id/block', 'user', ({ user, params }) => {
+  const t = userById(str(params.id, 60));
+  if (!t || t.deleted) throw notFound('المستخدم غير موجود');
+  if (t.id === user.id) throw bad('لا يمكنك حظر نفسك');
+  if (t.system) throw bad('لا يمكن حظر هذا الحساب');
+  throttle('bl' + user.id, 30, 60000);
+  if (!Array.isArray(user.blocked)) user.blocked = [];
+  if (!user.blocked.includes(t.id)) {
+    if (user.blocked.length >= 500) throw bad('وصلت للحد الأقصى من المحظورين');
+    user.blocked.push(t.id);
+  }
+  const me = user.id;
+  db.friendships = db.friendships.filter((f) => !((f.a === me && f.b === t.id) || (f.a === t.id && f.b === me)));
+  db.friend_requests = db.friend_requests.filter((r) => !((r.from === me && r.to === t.id) || (r.from === t.id && r.to === me)));
+  db.follows = db.follows.filter((f) => !((f.from === me && f.to === t.id) || (f.from === t.id && f.to === me)));
+  save();
+  return { ok: true, blocked: true, id: t.id };
+});
+/** POST /users/:id/unblock */
+POST('/users/:id/unblock', 'user', ({ user, params }) => {
+  if (Array.isArray(user.blocked)) { user.blocked = user.blocked.filter((x) => x !== params.id); save(); }
+  return { ok: true, blocked: false, id: params.id };
+});
+/** GET /users/me/blocks → {blocked: [{id,name,badge,avatar_url,bio,mutual}]} */
+GET('/users/me/blocks', 'user', ({ user }) => ({
+  blocked: blockedIds(user.id).map(userById).filter((u) => u && !u.deleted).map((u) => personPublic(u, user.id)),
+}));
 
 // ───────── قوائم المستخدم والمتابعة ─────────
 GET('/users/:id/friends', 'optional', ({ params, user }) => peopleList(friendIds(listTarget(params.id, user).id), user));
@@ -3343,11 +3499,11 @@ POST('/users/:id/follow', 'user', ({ user, params }) => {
   if (!privacyOf(t).allow_follow) throw forbidden('هذا المستخدم لا يسمح بالمتابعة');
   throttle('fo' + user.id, 60, 60000);
   if (!db.follows.some((f) => f.from === user.id && f.to === t.id)) { db.follows.push({ from: user.id, to: t.id, at: now() }); save(); }
-  return { ok: true, following: true, followers_count: followerIds(t.id).length };
+  return { ok: true, following: true, followers_count: liveCount(followerIds(t.id)) };
 });
 POST('/users/:id/unfollow', 'user', ({ user, params }) => {
   db.follows = db.follows.filter((f) => !(f.from === user.id && f.to === params.id)); save();
-  return { ok: true, following: false, followers_count: followerIds(params.id).length };
+  return { ok: true, following: false, followers_count: liveCount(followerIds(params.id)) };
 });
 
 // ───────── تعديل/حذف المنشورات ─────────
@@ -3407,11 +3563,32 @@ POST('/watch/progress', 'user', ({ user, body }) => {
   const sid = str(body.series_id, 60);
   if (!sid) throw bad('series_id مطلوب');
   const key = toInt(body.episode_key, 0);
+  throttle('wp' + user.id, 120, 60000);
+  const t = now();
+  const pos = Math.max(0, toInt(body.position_ms, 0)); const dur = Math.max(0, toInt(body.duration_ms, 0));
   const mine = db.watch[user.id] = db.watch[user.id] || {};
-  mine[sid + ':' + key] = { series_id: sid, episode_key: key, position_ms: Math.max(0, toInt(body.position_ms, 0)), duration_ms: Math.max(0, toInt(body.duration_ms, 0)), updated_at: now() };
+  const k = sid + ':' + key; const prev = mine[k];
+  mine[k] = { series_id: sid, episode_key: key, position_ms: pos, duration_ms: dur, updated_at: t };
+  // رصيد الثواني: تقدّم الموضع منذ النداء السابق، لا يتجاوز الزمن الفعلي المنقضي (×1.25 + ثانيتان) ولا الحد الأقصى.
+  // أول نداء عن حلقة يُحتسب بحد 30 ثانية (قد يكون المستخدم استأنف من منتصفها). الرجوع للخلف/إعادة المشاهدة يبدأ رصيداً جديداً.
+  let credit;
+  if (!prev) credit = Math.min(pos, WATCH_FIRST_CREDIT_MS);
+  else {
+    const delta = pos >= prev.position_ms ? pos - prev.position_ms : Math.min(pos, WATCH_FIRST_CREDIT_MS);
+    credit = Math.min(delta, Math.max(0, t - (prev.updated_at || 0)) * 1.25 + 2000);
+  }
+  credit = Math.max(0, Math.min(credit, WATCH_MAX_CREDIT_MS));
+  const ws = wstatsOf(user);
+  if (credit > 0) ws.secs[sid] = (Number(ws.secs[sid]) || 0) + credit / 1000;
+  let newChapter = false;
+  if (dur > 0 && pos >= dur * WATCH_DONE_RATIO && key > 0) {
+    const done = Array.isArray(ws.done[sid]) ? ws.done[sid] : (ws.done[sid] = []);
+    if (!done.includes(key) && done.length < WATCH_DONE_KEEP) { done.push(key); newChapter = true; }
+  }
+  user.watch_secs = activityTotals(user).secs; // يغذّي الأصفر (100 ساعة)
   const keys = Object.keys(mine);
-  if (keys.length > 3000) for (const k of keys.sort((a, b) => mine[a].updated_at - mine[b].updated_at).slice(0, keys.length - 3000)) delete mine[k];
-  lazySave();
+  if (keys.length > 3000) for (const x of keys.sort((a, b) => mine[a].updated_at - mine[b].updated_at).slice(0, keys.length - 3000)) delete mine[x];
+  if (newChapter) save(); else lazySave(); // إكمال حلقة يُحفظ فوراً؛ بقية النداءات مؤجَّلة
   return { ok: true };
 });
 /** POST /activity/download {series_id, episode_key} — حلقة اكتمل تحميلها على جهاز العضو */
@@ -3588,7 +3765,7 @@ POST('/admin/series/:id/episodes/bulk', 'admin', ({ params, body }) => {
       sources: Object.fromEntries(Object.entries(dl).filter(([, p]) => str(p)).map(([q, p]) => [q, fill(p)])),
     }, null);
     const i = list.findIndex((x) => x.season === season && x.number === n);
-    if (i >= 0) { e.doodstream_url = list[i].doodstream_url || ''; e.player_urls = { ...(list[i].player_urls || {}), ...e.player_urls }; e.download_urls = { ...(list[i].download_urls || {}), ...e.download_urls }; list.splice(i, 1); }
+    if (i >= 0) { Object.assign(e, normIntro({}, list[i])); e.doodstream_url = list[i].doodstream_url || ''; e.player_urls = { ...(list[i].player_urls || {}), ...e.player_urls }; e.download_urls = { ...(list[i].download_urls || {}), ...e.download_urls }; list.splice(i, 1); }
     list.push(e); added++;
   }
   sortEpisodes(list); syncSeriesFromEpisodes(params.id); save();
@@ -3927,11 +4104,10 @@ DEL('/admin/groups/:id', 'admin', ({ params }) => {
 // ───────── نشاط الأعضاء والإشراف المتقدم (docs/ADMIN_API.md) ─────────
 function adminUserDetail(u) {
   const s = seenOf(u.id) || {}; const lib = db.libraries[u.id] || {};
-  let chapters = 0; for (const v of Object.values(lib.read_chapters || {})) chapters += Array.isArray(v) ? v.length : 0;
-  let secs = 0; for (const v of Object.values(lib.reading_seconds || {})) secs += toInt(v, 0);
+  const tot = activityTotals(u);
   return {
     ...adminUserView(u), first_seen: s.first_seen || 0, sessions: s.sessions || 0, app_seconds: s.app_seconds || 0,
-    chapters_read: chapters, reading_seconds: secs, friends: friendIds(u.id).length, followers: followerIds(u.id).length,
+    chapters_read: tot.chapters, reading_seconds: tot.secs, friends: liveCount(friendIds(u.id)), followers: liveCount(followerIds(u.id)),
   };
 }
 const adminUserOf = (id) => { const u = userById(id); if (!u || u.deleted) throw notFound('العضو غير موجود'); return u; };
@@ -4643,7 +4819,7 @@ function epForm(s,e,done){
   var QS=['144p','320p','720p','1080p'];
   var fields=[{k:'thumb',label:'صورة الحلقة (اختياري)',type:'image'},{k:'season',label:'الموسم',type:'number'},{k:'number',label:'رقم الحلقة',type:'number'},
     {k:'title',label:'عنوان الحلقة'},{k:'description',label:'وصف الحلقة',type:'textarea'},{k:'duration',label:'المدة (دقائق)',type:'number'},{k:'date',label:'تاريخ العرض'},
-    {k:'is_new',label:'حلقة جديدة',type:'check'},{k:'player_url',label:'رابط المشغّل الخاص',dir:'ltr',ph:'https://...'},{k:'doodstream_url',label:'رابط DoodStream (السيرفر الثاني)',dir:'ltr',ph:'https://...'}];
+    {k:'is_new',label:'حلقة جديدة',type:'check'},{k:'intro_start',label:'بداية المقدمة (ثانية)',type:'number'},{k:'intro_end',label:'نهاية المقدمة (ثانية)',type:'number'},{k:'player_url',label:'رابط المشغّل الخاص',dir:'ltr',ph:'https://...'},{k:'doodstream_url',label:'رابط DoodStream (السيرفر الثاني)',dir:'ltr',ph:'https://...'}];
   PLAYER_IDS.forEach(function(id){fields.push({k:'pu_'+id,label:PLAYER_LABELS[id]+' ('+id+')',dir:'ltr',ph:'https://...'})});
   PLAYER_IDS.forEach(function(id){fields.push({k:'dlp_'+id,label:'تحميل '+PLAYER_LABELS[id]+' ('+id+')',dir:'ltr',ph:'https://...'})});
   QS.forEach(function(q){fields.push({k:'dl_'+q,label:'رابط تنزيل '+q,dir:'ltr',ph:'https://...'})});
@@ -4652,7 +4828,7 @@ function epForm(s,e,done){
   if(e){e.sources.forEach(function(x){vals['dl_'+x.quality]=x.url});e.subtitles.forEach(function(t,i){if(i<3){vals['sl'+i]=t.lang;vals['su'+i]=t.url;vals['sn'+i]=t.label}});if(e.player_urls)Object.keys(e.player_urls).forEach(function(id){vals['pu_'+id]=e.player_urls[id]});if(e.download_urls)Object.keys(e.download_urls).forEach(function(id){vals['dlp_'+id]=e.download_urls[id]})}
   else vals.number=1;
   var mm=modal(e?'تعديل الحلقة':'حلقة جديدة',form(fields,vals,'حفظ الحلقة',function(v){
-    var o={thumb:v.thumb,season:v.season,number:v.number,title:v.title,description:v.description,duration:v.duration,date:v.date,is_new:v.is_new,player_url:v.player_url,doodstream_url:v.doodstream_url,player_urls:{},download_urls:{},sources:[],subtitles:[]};
+    var o={thumb:v.thumb,season:v.season,number:v.number,title:v.title,description:v.description,duration:v.duration,date:v.date,is_new:v.is_new,intro_start:v.intro_start,intro_end:v.intro_end,player_url:v.player_url,doodstream_url:v.doodstream_url,player_urls:{},download_urls:{},sources:[],subtitles:[]};
     QS.forEach(function(q){if(v['dl_'+q])o.sources.push({quality:q,url:v['dl_'+q]})});
     PLAYER_IDS.forEach(function(id){if(v['pu_'+id])o.player_urls[id]=v['pu_'+id]});
     PLAYER_IDS.forEach(function(id){if(v['dlp_'+id])o.download_urls[id]=v['dlp_'+id]});
