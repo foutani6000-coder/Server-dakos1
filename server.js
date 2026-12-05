@@ -2215,6 +2215,24 @@ GET('/app-version', 'none', () => {
     notes: v.notes == null ? d.notes : str(v.notes, 2000),
   };
 });
+/** تحديث رقم إصدار التطبيق (يستدعيه سير عمل البناء تلقائياً بعد كل بناء ناجح). يحفظ في db.settings.app_version فيتزامن إلى Mongo ثم Neon عبر save(). */
+POST('/admin/app-version', 'admin', ({ body }) => {
+  const v = str(body.latest_version, 40).replace(/^v/i, '');
+  if (!/^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/.test(v)) throw bad('latest_version غير صالح (مثال: 1.1.0)');
+  const build = Number(body.build_number);
+  if (!Number.isFinite(build) || build < 0) throw bad('build_number غير صالح');
+  const url = str(body.download_url, 2048);
+  if (!/^https:\/\//.test(url)) throw bad('download_url يجب أن يبدأ بـ https://');
+  db.settings.app_version = {
+    latest_version: v,
+    build_number: Math.trunc(build),
+    download_url: url,
+    force_update: bool(body.force_update, false),
+    notes: body.notes == null ? '' : str(body.notes, 2000),
+  };
+  save();
+  return { ok: true, app_version: db.settings.app_version };
+});
 // قاعدة البيانات المزدوجة: حالة مفصلة (أدمن) + جسر Firebase الداخلي + عدّ رخيص للتحقق.
 GET('/admin/db-status', 'admin', async () => dualStatusVerbose());
 GET('/admin/series/:id/episodes/count', 'admin', ({ params }) => {
