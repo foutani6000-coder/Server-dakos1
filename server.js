@@ -63,7 +63,7 @@
   [5]  الأخبار والإشعارات: GET /news  /news/:id  /notifications
   [6]  المكتبة:       GET /library   POST /library/{sync,lists,lists/:id/items}
   [7]  المنشورات:     GET|POST /posts   POST /posts/:id/{react,vote}   GET /posts/:id/reactions   GET|POST /posts/:id/comments
-  [8]  المحادثات:     GET|POST /chats   GET|POST /chats/:id/messages
+  [8]  المحادثات:     GET|POST /chats   GET|POST /chats/:id/messages   POST /series/:id/share
   [9]  المجموعات:     /groups ... (إنشاء/انضمام/أدوار/رسائل)
   [11] التواصل:       POST /auth/facebook   GET|POST /users/me/{privacy,about}   /friends/*   /users/:id/{friends,followers,following,follow,unfollow}
                       POST /posts/:id/{edit,delete}  /posts|series/.../comments/:cid/{react,edit,delete}   POST /activity/{heartbeat,events,download}  /watch/progress
@@ -3030,12 +3030,14 @@ POST('/chats', 'user', ({ user, body }) => {
   if (!c) { c = { id: uid('ch'), members: [user.id, other.id], messages: [], at: now() }; db.chats.push(c); save(); }
   return chatPublic(c, user.id);
 });
+/** بطاقة المسلسل المرفقة برسالة مشاركة (حيّة: التقييم وعدد الحلقات محدّثان). null إن حُذف المسلسل أو أُخفي. */
+const chatSeriesCard = (m) => { const s = seriesById(m.series_id); return s && !isHidden(s.id) ? seriesPublic(s) : null; };
 GET('/chats/:id/messages', 'user', ({ user, params }) => {
   const c = chatMine(user, params.id);
   let changed = false;
   for (const m of c.messages) if (m.from !== user.id && !(m.read || []).includes(user.id)) { (m.read = m.read || []).push(user.id); changed = true; }
   if (changed) save();
-  return c.messages.slice(-300).map((m) => ({ id: m.id, text: m.text, mine: m.from === user.id, created_at: rel(m.at), created_ts: m.at }));
+  return c.messages.slice(-300).map((m) => ({ id: m.id, text: m.text, mine: m.from === user.id, created_at: rel(m.at), created_ts: m.at, ...(m.series_id ? { series: chatSeriesCard(m) } : {}) }));
 });
 POST('/chats/:id/messages', 'user', ({ user, params, body }) => {
   needActive({ user }); needVoice(user);
@@ -3048,6 +3050,28 @@ POST('/chats/:id/messages', 'user', ({ user, params, body }) => {
   c.messages.push(m); if (c.messages.length > CHAT_KEEP) c.messages.splice(0, c.messages.length - CHAT_KEEP);
   save();
   return { id: m.id, text, mine: true, created_at: rel(m.at), created_ts: m.at };
+});
+/** مشاركة مسلسل مع أصدقاء: {user_ids:[...]}. تصل كبطاقة داخل المحادثة الخاصة بكل صديق (للأصدقاء فقط). */
+POST('/series/:id/share', 'user', ({ user, params, body }) => {
+  needActive({ user }); needVoice(user);
+  const s = seriesById(params.id);
+  if (!s || isHidden(s.id)) throw notFound('المسلسل غير موجود');
+  const ids = uniq((Array.isArray(body.user_ids) ? body.user_ids : []).map((x) => str(x, 60)).filter(Boolean)).slice(0, 200);
+  if (!ids.length) throw bad('اختر صديقاً واحداً على الأقل');
+  throttle('sh' + user.id, 10, 60000);
+  const text = `شارك معك مسلسل «${s.title}»`;
+  let sent = 0;
+  for (const id of ids) {
+    const other = userById(id);
+    if (!other || other.id === user.id || other.deleted || !areFriends(user.id, other.id) || blockedEither(user.id, other.id)) continue;
+    let c = chatFor(user.id, other.id);
+    if (!c) { c = { id: uid('ch'), members: [user.id, other.id], messages: [], at: now() }; db.chats.push(c); }
+    c.messages.push({ id: uid('m'), from: user.id, text, at: now(), read: [], series_id: s.id });
+    if (c.messages.length > CHAT_KEEP) c.messages.splice(0, c.messages.length - CHAT_KEEP);
+    sent++;
+  }
+  if (sent) save();
+  return { ok: true, sent, skipped: ids.length - sent };
 });
 
 // ════════════════════════════════════════════════════════════════════════
