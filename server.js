@@ -52,7 +52,7 @@
  ربط التطبيق:  API_BASE_URL في build_config.json = رابط هذا الخادم (يُقبل أيضاً مع بادئة /api).
 
  فهرس المسارات (من الأصغر إلى الأكبر) — التفصيل في الأقسام أدناه:
-  [1]  النظام:        GET /  /health  /config   +   /uploads/*
+  [1]  النظام:        GET /  /health  /app-version  /config   +   /uploads/*
   [2]  الحساب:        POST /auth/{register,login,google,forgot-password,reset-password}
                       GET|POST /users/me      GET /users/:id
   [3]  الكتالوج:      GET /home  /search  /catalog/:section  /genres/:genre
@@ -2198,6 +2198,23 @@ function needActive(ctx) {
 // ════════════════════════════════════════════════════════════════════════
 GET('/', 'none', () => ({ name: 'Sedhok API', status: 'ok', admin: '/admin', health: '/health' }));
 GET('/health', 'none', () => ({ ok: true, role: SERVER_ROLE, peer: PEER_URL ? (peerDownUntil > now() ? 'down' : 'up') : 'none', storage: MONGO_ON ? 'mongo' : (PG ? 'neon' : 'file'), runtime: SERVERLESS ? 'serverless' : 'server', time: new Date().toISOString(), series: db.series.length, users: db.users.length, db: dualMode, neon: dualStatus().neon, mongo: dualStatus().mongo }));
+/** أحدث إصدار للتطبيق (عام، بلا مفتاح API). يُقرأ من db.settings.app_version إن وُجد وإلا القيم الافتراضية. */
+const APP_VERSION_DEFAULT = {
+  latest_version: '1.1.0', build_number: 60, force_update: false, notes: '',
+  download_url: 'https://github.com/foutani500-rgb/sedhok-releases/releases/download/v1.1.0/sedhok-arm64-v8a.apk',
+};
+GET('/app-version', 'none', () => {
+  const v = isObj(db.settings.app_version) ? db.settings.app_version : {};
+  const d = APP_VERSION_DEFAULT;
+  const build = Number(v.build_number);
+  return {
+    latest_version: str(v.latest_version, 40) || d.latest_version,
+    build_number: Number.isFinite(build) && v.build_number !== '' && v.build_number != null ? Math.trunc(build) : d.build_number,
+    download_url: str(v.download_url, 2048) || d.download_url,
+    force_update: bool(v.force_update, d.force_update),
+    notes: v.notes == null ? d.notes : str(v.notes, 2000),
+  };
+});
 // قاعدة البيانات المزدوجة: حالة مفصلة (أدمن) + جسر Firebase الداخلي + عدّ رخيص للتحقق.
 GET('/admin/db-status', 'admin', async () => dualStatusVerbose());
 GET('/admin/series/:id/episodes/count', 'admin', ({ params }) => {
@@ -5138,7 +5155,7 @@ async function handle(req, res) {
 
   const { r, m } = match;
   // مفتاح التطبيق (اختياري): يلزم توكن مستخدم/أدمن أو API_KEY لكل مسارات التطبيق
-  if (API_KEY && r.auth !== 'admin' && p !== '/admin/login' && p !== '/broadcasts' && !ident.user && !ident.admin && !ident.apiKey && !['/', '/health'].includes(p)) {
+  if (API_KEY && r.auth !== 'admin' && p !== '/admin/login' && p !== '/broadcasts' && !ident.user && !ident.admin && !ident.apiKey && !['/', '/health', '/app-version'].includes(p)) {
     return send(res, 401, { message: 'مفتاح التطبيق مطلوب', error: 'api_key_required' });
   }
   if (r.auth === 'admin' && !ident.admin) return send(res, 401, { message: 'يلزم تسجيل دخول الأدمن', error: 'admin_required' });
