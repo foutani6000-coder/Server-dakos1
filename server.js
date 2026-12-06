@@ -572,7 +572,9 @@ async function mongoDb() {
   if (now() < mongoDownUntil) return null;
   try {
     if (!mongoClientP) {
-      mongoClientP = new MongoClient(MONGODB_URI, { maxPoolSize: 5, serverSelectionTimeoutMS: MONGO_CONNECT_TIMEOUT }).connect()
+      // إصلاح بطء الإقلاع البارد: مجمّع 10 اتصالات بدل 5 — كل اتصال ينفّذ عملية واحدة في آن واحد،
+      // فمع 5 كانت الـ22 قراءة تتسلسل على نحو 5 جولات بدل 3 (الاتصالات تُفتح عند الحاجة فقط).
+      mongoClientP = new MongoClient(MONGODB_URI, { maxPoolSize: 10, serverSelectionTimeoutMS: MONGO_CONNECT_TIMEOUT }).connect()
         .catch((e) => { mongoClientP = null; throw e; });
     }
     return (await mongoClientP).db(MONGO_DB_NAME);
@@ -629,11 +631,11 @@ async function mongoFindChanged(sinceClock) {
   const d = await mongoDb(); if (!d) return null;
   const names = ['meta', 'settings', 'series', 'episodes', 'users', 'libraries', 'ratings', 'watch', 'resets', 'news', 'posts', 'comments', 'broadcasts', 'chats', 'groups', 'reports', 'friendships', 'friend_requests', 'follows', 'activity_seen', 'activity_events', 'activity_downloads'];
   const out = [];
+  // إصلاح بطء الإقلاع البارد: قراءة المجموعات بالتوازي (Promise.all) بدل التتابع
+  // (for + await) — المجموعات مستقلة؛ الترتيب محفوظ لأن Promise.all يعيد النتائج بترتيب names.
   try {
-    for (const n of names) {
-      const docs = await d.collection(n).find({ _sync_ver: { $gte: sinceClock } }).toArray();
-      for (const doc of docs) out.push({ coll: n, doc });
-    }
+    const results = await Promise.all(names.map((n) => d.collection(n).find({ _sync_ver: { $gte: sinceClock } }).toArray()));
+    results.forEach((docs, i) => { for (const doc of docs) out.push({ coll: names[i], doc }); });
     return out;
   } catch (e) { mongoDown(e); return null; }
 }
@@ -675,7 +677,9 @@ async function mongoEnsureIndexes() {
     ['activity_events', { user_id: 1, at: -1 }, {}],
     ['activity_downloads', { user_id: 1, at: -1 }, {}],
   ];
-  try { for (const [coll, spec, opts] of specs) await d.collection(coll).createIndex(spec, opts); mongoIndexesDone = true; }
+  // إصلاح بطء الإقلاع البارد: إنشاء الفهارس كلها بالتوازي (Promise.all) بدل واحد تلو الآخر —
+  // الفهارس مستقلة عن بعضها، فتتحول 15 رحلة شبكة متتالية إلى رحلة واحدة تقريباً.
+  try { await Promise.all(specs.map(([coll, spec, opts]) => d.collection(coll).createIndex(spec, opts))); mongoIndexesDone = true; }
   catch (e) { dualLogWarn('⚠ فشل إنشاء فهارس Mongo (تُعاد لاحقاً): ' + String(e.message).slice(0, 150)); }
 }
 // قراءة كل المجموعات (للمصالحة والتحميل من Mongo) — كائن {collection: [docs]}
@@ -687,7 +691,9 @@ async function mongoReadAll() {
   const d = await mongoDb(); if (!d) return null;
   const names = ['meta', 'settings', 'series', 'episodes', 'users', 'libraries', 'ratings', 'watch', 'resets', 'news', 'posts', 'comments', 'broadcasts', 'chats', 'groups', 'reports', 'friendships', 'friend_requests', 'follows', 'activity_seen', 'activity_events', 'activity_downloads'];
   const out = {};
-  try { for (const n of names) out[n] = await d.collection(n).find({}).toArray(); return out; }
+  // إصلاح بطء الإقلاع البارد: قراءة الـ22 مجموعة بالتوازي في Promise.all واحد ثم توزيعها
+  // على أسمائها بنفس ترتيب names؛ عند فشل أي قراءة يُسجَّل الخطأ وتُعاد null كما كان.
+  try { const res = await Promise.all(names.map((n) => d.collection(n).find({}).toArray())); names.forEach((n, i) => { out[n] = res[i]; }); return out; }
   catch (e) { mongoDown(e); return null; }
 }
 
@@ -1343,7 +1349,9 @@ async function neonApplyChangesSince(sinceVer) {
 // تحميل الوثيقة كاملة من Mongo (يُستخدم عند الإقلاع فقط — لا نسخة ذاكرة بعد).
 // يعيد true عند التحميل، false عند الفراغ، ويرمي عند خطأ اتصال.
 async function mongoLoadDoc() {
-  const all = await mongoReadAll();
+  // إصلاح بطء الإقلاع البارد: إنشاء الفهارس مستقل عن القراءة، فيعملان معاً في Promise.all
+  // بدل أن ينتظر الفهرسُ انتهاءَ القراءة (يوفّر دفعة شبكة كاملة). mongoEnsureIndexes تتولى أخطاءها بنفسها.
+  const [all] = await Promise.all([mongoReadAll(), mongoEnsureIndexes()]);
   if (!all) throw new Error('تعذّر تحميل البيانات من Mongo');
   const doc = mongoDocsToDoc(all);
   const hasMeta = !!(all.meta || []).length;
@@ -1355,8 +1363,7 @@ async function mongoLoadDoc() {
   dualClock = Math.max(0, Number((meta && meta.mongo_clock) || 0));
   lastMongoClockSeen = dualClock;
   mongoSnapshot = cloneDoc(db);
-  await mongoEnsureIndexes();
-  return true;
+  return true; // الفهارس أُنشئت أعلاه بالتوازي مع القراءة
 }
 // الدمج العائد عند عودة Mongo (يُستدعى من syncIfStale).
 // حارس مركزي: وثيقة Neon تُنسخ أولاً وتُستعاد عند أي فشل — لا مسح صامت أبداً.
@@ -1693,6 +1700,103 @@ function activityTotals(u) {
 function watchSecsOf(u) {
   if (u.watch_secs === undefined) u.watch_secs = activityTotals(u).secs;
   return u.watch_secs;
+}
+// ───────── الأختام وسلاسل الأيام: يحسبها السيرفر ويمنحها وحده ─────────
+// الهاتف لا يستطيع كتابة: stamps / best_streak / best_day_chapters / night_seconds / read_days / companion_streak.
+// المصدر الوحيد: POST /watch/progress (ثوانٍ موثّقة بالزمن الفعلي) + قوائم المكتبة المحفوظة في الحساب.
+const STAMP_DEFS = [
+  ['first_stamp', 'chapters', 1], ['chapters_10', 'chapters', 10], ['chapters_50', 'chapters', 50], ['chapters_200', 'chapters', 200], ['chapters_500', 'chapters', 500],
+  ['time_60', 'minutes', 60], ['time_600', 'minutes', 600], ['time_3000', 'minutes', 3000],
+  ['streak_3', 'streak', 3], ['streak_7', 'streak', 7], ['streak_30', 'streak', 30], ['streak_100', 'streak', 100],
+  ['started_5', 'started', 5], ['started_20', 'started', 20],
+  ['follow_1', 'followed', 1], ['follow_10', 'followed', 10], ['fav_5', 'favorites', 5],
+  ['rec_1', 'recommended', 1], ['rec_5', 'recommended', 5],
+  ['night_30', 'nightMinutes', 30], ['marathon_5', 'bestDayChapters', 5],
+].map(([id, stat, target]) => ({ id, stat, target }));
+const STAMP_DAY_MIN_SECS = 60;        // اليوم يُحتسب في السلسلة إذا شاهد فيه 60 ثانية موثّقة على الأقل
+const STAMP_DAYS_KEEP = 400;
+const STAMP_EP_MIN_RATIO = 0.4;       // الحلقة لا تُحتسب مكتملة إلا إذا وُثّق مشاهدة 40% منها فعلياً
+const STAMP_EP_MIN_UNKNOWN_MS = 120000;
+// my_ratings: مصدره الوحيد جدول db.ratings (يُبنى عند كل قراءة ولا يُخزَّن نسخة ثانية في app_state)
+// companion_xp: يُخزَّن في user.companion.xp ويُقبل بقاعدة «الأكبر يفوز» (انظر companionXpOf / mergeCompanionXp)
+const SERVER_OWNED_STATE_KEYS = ['stamps', 'best_streak', 'best_day_chapters', 'night_seconds', 'read_days', 'companion_streak', 'companion_day', 'my_ratings', 'companion_xp'];
+const COMPANION_XP_MAX = 10000;       // سقف معقول (أعلى مستوى في التطبيق عند 120 نقطة)
+const COMPANION_CHECKIN_XP = 8;       // نقاط الزيارة اليومية الأولى (نفس قيمة التطبيق)
+const companionOf = (u) => (isObj(u.companion) ? u.companion : (u.companion = { day: '', streak: 0 }));
+/** نقاط الرفيق المحفوظة؛ تُرحَّل منها القيمة القديمة المخزّنة في app_state مرة واحدة */
+function companionXpOf(u) {
+  const c = companionOf(u);
+  if (isObj(u.app_state) && 'companion_xp' in u.app_state) {
+    c.xp = Math.max(n0(c.xp), Math.min(COMPANION_XP_MAX, n0(u.app_state.companion_xp)));
+    delete u.app_state.companion_xp;
+  }
+  c.xp = Math.min(COMPANION_XP_MAX, n0(c.xp));
+  return c.xp;
+}
+/** السيرفر يقبل الرقم الأكبر الذي يرسله التطبيق (لا ينقص أبداً، ولا يتجاوز السقف) */
+function mergeCompanionXp(u, v) {
+  const n = Number(v);
+  const cur = companionXpOf(u);
+  if (!Number.isFinite(n)) return cur;
+  const c = companionOf(u);
+  c.xp = Math.max(cur, Math.min(COMPANION_XP_MAX, n0(n)));
+  return c.xp;
+}
+/** تقييماتي {series_id: 1..10} تُبنى من جدول التقييمات الأصلي فقط (بلا نسخة مكررة) */
+function myRatingsOf(u) {
+  const out = {}; let n = 0;
+  for (const [sid, m] of Object.entries(db.ratings || {})) {
+    if (!m || m[u.id] === undefined) continue;
+    const r = toInt(m[u.id], 0); if (r < 1 || r > 10) continue;
+    if (!seriesById(sid)) continue;
+    out[sid] = r;
+    if (++n >= 500) break;
+  }
+  return out;
+}
+const clampTz = (v) => Math.max(-720, Math.min(840, toInt(v, 0)));
+const dayKeyAt = (t, tz) => new Date(t + tz * 60000).toISOString().slice(0, 10);
+function currentStreakOf(ws, t) {
+  const tz = clampTz(ws.tz); const d = isObj(ws.dsecs) ? ws.dsecs : {};
+  const has = (k) => (Number(d[k]) || 0) >= STAMP_DAY_MIN_SECS;
+  let ts = t; let k = dayKeyAt(ts, tz);
+  if (!has(k)) { ts -= 86400000; k = dayKeyAt(ts, tz); }
+  let n = 0;
+  while (has(k) && n < 4000) { n++; ts -= 86400000; k = dayKeyAt(ts, tz); }
+  return n;
+}
+function stampStatsOf(u) {
+  const ws = wstatsOf(u); const lib = bridgeLib(u.id); const t = now();
+  let chapters = 0; let secs = 0; let started = 0;
+  for (const v of Object.values(ws.done)) chapters += Array.isArray(v) ? v.length : 0;
+  for (const v of Object.values(ws.secs)) { const n = Number(v) || 0; secs += n; if (n >= 60) started++; }
+  const alive = (a) => new Set((Array.isArray(a) ? a : []).map(String).filter((x) => seriesById(x))).size;
+  const cur = currentStreakOf(ws, t);
+  return {
+    chapters, minutes: Math.floor(secs / 60), started, followed: alive(lib.followed), favorites: alive(lib.favorites), recommended: alive(lib.recommended),
+    streak: Math.max(cur, n0(ws.best_streak)), current_streak: cur, nightMinutes: Math.floor(n0(ws.night_secs) / 60), bestDayChapters: n0(ws.best_day), secs,
+  };
+}
+/** يمنح الأختام المستحقة (ولا يسحبها أبداً). يعيد معرّفات الأختام الجديدة. */
+function grantStamps(u) {
+  const t = now(); const st = stampStatsOf(u); const ws = wstatsOf(u);
+  if (st.current_streak > n0(ws.best_streak)) ws.best_streak = st.current_streak;
+  if (!isObj(u.stamps)) u.stamps = {};
+  const fresh = [];
+  for (const d of STAMP_DEFS) if (!u.stamps[d.id] && (st[d.stat] || 0) >= d.target) { u.stamps[d.id] = t; fresh.push(d.id); }
+  return fresh;
+}
+/** الحقول التي يملكها السيرفر وحده، تُدمج في /users/me/state فتتغلّب على أي شيء قديم محفوظ من الهاتف */
+function serverOwnedState(u) {
+  grantStamps(u);
+  const ws = wstatsOf(u); const st = stampStatsOf(u); const c = isObj(u.companion) ? u.companion : {};
+  const days = Object.keys(isObj(ws.dsecs) ? ws.dsecs : {}).filter((k) => (Number(ws.dsecs[k]) || 0) >= STAMP_DAY_MIN_SECS).sort();
+  return {
+    stamps: { ...u.stamps }, best_streak: st.streak, best_day_chapters: st.bestDayChapters, night_seconds: n0(ws.night_secs),
+    read_days: days, companion_streak: n0(c.streak), companion_day: c.day || '',
+    companion_xp: companionXpOf(u), my_ratings: myRatingsOf(u),
+    stamp_stats: { chapters: st.chapters, minutes: st.minutes, started: st.started, followed: st.followed, favorites: st.favorites, recommended: st.recommended, streak: st.streak, current_streak: st.current_streak, nightMinutes: st.nightMinutes, bestDayChapters: st.bestDayChapters },
+  };
 }
 /** العلامة الفعلية: البنفسجي يمنحه الأدمن فقط ويتقدّم، ثم الأصفر تلقائياً عند 100 ساعة، ثم المخزَّنة */
 function effBadge(u) {
@@ -2560,6 +2664,7 @@ let lastViewSave = 0;
 /** العدّاد يزداد في الذاكرة دائماً ويُكتب مع أي حفظ آخر؛ حفظ مستقل كل VIEW_SAVE_MS فقط (بدل حفظ مع كل مشاهدة) */
 function viewsSave() { if (now() - lastViewSave > VIEW_SAVE_MS) { lastViewSave = now(); lazySave(); } }
 GET('/series/:id/episodes', 'none', ({ params, ip, q }) => {
+  rateLimit(ip, 'eps', 150, 60000); // يمنع سحب روابط كل الحلقات آلياً (150 طلباً/دقيقة لكل IP أكثر بكثير من الاستعمال الطبيعي)
   const s = seriesById(params.id);
   if (!s || isHidden(s.id)) throw notFound('العمل غير موجود');
   if (COUNT_VIEWS) {
@@ -2881,8 +2986,9 @@ POST('/library/sync', 'user', ({ user, body }) => {
   }
   if (isObj(body.reading_seconds) || isObj(body.read_chapters)) user.watch_secs = activityTotals(user).secs; // يغذّي الأصفر (100 ساعة)
   if (Array.isArray(body.recommended)) lib.recommended = uniq(body.recommended.map((x) => str(x, 60)).filter(Boolean)).slice(0, 200);
+  const freshStamps = grantStamps(user);
   save();
-  return { ok: true };
+  return { ok: true, new_stamps: freshStamps };
 });
 POST('/library/lists', 'user', ({ user, body }) => {
   const name = str(body.name, 60);
@@ -3192,11 +3298,18 @@ function findGroup(idOrCode) {
 const gTouch = (g) => { g.members = g.members.filter((m) => userById(m.id)); };
 const groupSort = (a, b) => ((b.messages.at(-1) || {}).at || b.at) - ((a.messages.at(-1) || {}).at || a.at);
 
-GET('/groups', 'user', ({ user }) => ({
-  mine: db.groups.filter((g) => gRole(g, user.id) !== 'none').sort(groupSort).map((g) => groupPublic(g, user.id)),
-  discover: db.groups.filter((g) => g.public && gRole(g, user.id) === 'none').map((g) => groupPublic(g, user.id)),
-  pending_for_me: db.groups.filter((g) => g.owner === user.id).reduce((a, g) => a + g.requests.length, 0),
-}));
+/** GET /groups?since=<etag> — التطبيق يسأل «هل تغيّر شيء منذ آخر مرة؟»: إن لم يتغيّر يرد السيرفر {unchanged:true, etag} بلا بيانات.
+ *  البصمة تُحسب من محتوى الرد لهذا المستخدم دون حقل «time» النسبي (منذ دقيقة…) كي لا يتغيّر وحده مع الوقت. */
+GET('/groups', 'user', ({ user, q }) => {
+  const out = {
+    mine: db.groups.filter((g) => gRole(g, user.id) !== 'none').sort(groupSort).map((g) => groupPublic(g, user.id)),
+    discover: db.groups.filter((g) => g.public && gRole(g, user.id) === 'none').map((g) => groupPublic(g, user.id)),
+    pending_for_me: db.groups.filter((g) => g.owner === user.id).reduce((a, g) => a + g.requests.length, 0),
+  };
+  const etag = contentHash(JSON.parse(JSON.stringify(out, (k, v) => (k === 'time' ? undefined : v))));
+  if (q && str(q.since, 64) === etag) return { unchanged: true, etag };
+  return { ...out, etag };
+});
 POST('/groups', 'user', ({ user, body }) => {
   needActive({ user });
   const name = str(body.name, 60);
@@ -3631,6 +3744,149 @@ GET('/users/me/blocks', 'user', ({ user }) => ({
 }));
 
 // ───────── قوائم المستخدم والمتابعة ─────────
+// ───────── حالة المستخدم المتزامنة (إعدادات + رفيق + أختام + إشعارات مقروءة…) ─────────
+// كل ما كان يُحفظ على الهاتف وحده (عدا تحميل الحلقات) يُحفظ هنا في حساب المستخدم.
+const STATE_KEYS = {
+  theme: 'str', accent_id: 'str', font_scale: 'num', data_mode: 'num', preferred_quality: 'str', subtitle_lang: 'str',
+  player_auto_next: 'bool', player_skip_seconds: 'num', player_intro_default: 'num', episodes_newest_first: 'bool',
+  companion_name: 'str', companion_mood: 'num', companion_color: 'num', companion_accessory: 'num',
+  companion_streak: 'num', companion_day: 'str', stamps: 'obj', read_days: 'arr', read_notifs: 'arr',
+  hidden_notifs: 'arr', recent_searches: 'arr', best_streak: 'num', best_day_chapters: 'num', night_seconds: 'num',
+  profile_bio: 'str', onboarded: 'bool', guide_seen: 'arr', guide_enabled: 'bool',
+};
+function cleanState(body) {
+  const out = {};
+  for (const [k, t] of Object.entries(STATE_KEYS)) {
+    if (SERVER_OWNED_STATE_KEYS.includes(k)) continue; // الأختام والسلاسل يحسبها السيرفر فقط
+    if (!(k in body)) continue;
+    const v = body[k];
+    if (t === 'str') out[k] = str(v, 200);
+    else if (t === 'num') { const n = Number(v); if (Number.isFinite(n)) out[k] = n; }
+    else if (t === 'bool') out[k] = bool(v);
+    else if (t === 'arr' && Array.isArray(v)) out[k] = v.slice(0, 500).map((x) => str(x, 80));
+    else if (t === 'obj' && isObj(v)) {
+      const o = {}; let n = 0;
+      for (const [kk, vv] of Object.entries(v)) { if (n++ >= 500) break; o[str(kk, 80)] = typeof vv === 'number' ? vv : str(vv, 80); }
+      out[k] = o;
+    }
+  }
+  return out;
+}
+const stateOut = (user) => { const o = { ...(isObj(user.app_state) ? user.app_state : {}), ...serverOwnedState(user) }; return o; };
+GET('/users/me/state', 'user', ({ user }) => { const st = stateOut(user); save(); return { state: st, updated_at: user.app_state_at || 0 }; });
+/** POST /users/me/device {token, platform} — يسجّل رمز FCM لجهاز هذا الحساب (يُنقل من أي حساب آخر سجّله قبله) */
+POST('/users/me/device', 'user', ({ user, body }) => {
+  throttle('dv' + user.id, 20, 60000);
+  const token = str(body.token, 400);
+  if (token.length < 20) throw bad('رمز الجهاز غير صالح');
+  const platform = str(body.platform, 20).toLowerCase() || 'android';
+  for (const u of db.users) if (u.id !== user.id && Array.isArray(u.devices) && u.devices.some((d) => d.token === token)) u.devices = u.devices.filter((d) => d.token !== token);
+  const list = (Array.isArray(user.devices) ? user.devices : []).filter((d) => d.token !== token);
+  list.unshift({ token, platform, at: now() });
+  user.devices = list.slice(0, 5);
+  save();
+  return { ok: true, devices: user.devices.length };
+});
+/** POST /users/me/device/delete {token} — عند تسجيل الخروج: لا تصل إشعارات هذا الحساب لهذا الجهاز بعدها */
+POST('/users/me/device/delete', 'user', ({ user, body }) => {
+  const token = str(body.token, 400);
+  if (Array.isArray(user.devices)) user.devices = token ? user.devices.filter((d) => d.token !== token) : [];
+  save();
+  return { ok: true };
+});
+/** POST /companion/checkin {tz_offset_min} — سلسلة زيارات الرفيق يحسبها السيرفر بيوم السيرفر */
+POST('/companion/checkin', 'user', ({ user, body }) => {
+  const t = now(); const ws = wstatsOf(user);
+  if (body && body.tz_offset_min !== undefined) ws.tz = clampTz(body.tz_offset_min);
+  const tz = clampTz(ws.tz); const today = dayKeyAt(t, tz); const yesterday = dayKeyAt(t - 86400000, tz);
+  const c = companionOf(user);
+  const first = c.day !== today;
+  let xpGained = 0;
+  if (first) {
+    c.streak = c.day === yesterday ? n0(c.streak) + 1 : 1; c.day = today;
+    // نقاط الزيارة اليومية يمنحها السيرفر مرة واحدة باليوم؛ وإن كان التطبيق قد أضافها محلياً وأرسلها فالأكبر يفوز (لا تتضاعف)
+    const before = companionXpOf(user);
+    c.xp = Math.min(COMPANION_XP_MAX, before + COMPANION_CHECKIN_XP);
+    xpGained = c.xp - before;
+    save();
+  }
+  return { ok: true, first_today: first, streak: n0(c.streak), companion_xp: companionXpOf(user), xp_gained: xpGained };
+});
+POST('/users/me/state', 'user', ({ user, body }) => {
+  throttle('st' + user.id, 60, 60000);
+  const src = isObj(body.state) ? body.state : body;
+  const patch = cleanState(src);
+  if (src && src.companion_xp !== undefined) mergeCompanionXp(user, src.companion_xp);
+  user.app_state = { ...(isObj(user.app_state) ? user.app_state : {}), ...patch };
+  for (const k of SERVER_OWNED_STATE_KEYS) delete user.app_state[k]; // تنظيف ما خزّنته نسخ قديمة من الهاتف
+  if (JSON.stringify(user.app_state).length > 120000) throw bad('حجم البيانات كبير');
+  user.app_state_at = now(); const st = stateOut(user); save();
+  return { ok: true, state: st, updated_at: user.app_state_at };
+});
+
+/** يتحقق من صلاحية عرض نشاط عضو (حظر/خصوصية) ويعيد {t, rel} */
+function activityTarget(params, user) {
+  const t = params.id === 'me' && user ? userById(user.id) : userById(params.id);
+  if (!t || t.deleted) throw notFound('المستخدم غير موجود');
+  const vid = user ? user.id : '';
+  if (vid && vid !== t.id) {
+    if (hasBlocked(t.id, vid)) throw notFound('المستخدم غير موجود');
+    if (hasBlocked(vid, t.id)) throw forbidden('لقد حظرت هذا المستخدم');
+  }
+  const rel = relationOf(vid, t.id); const pr = privacyOf(t);
+  if (pr.private_account && rel !== 'self' && rel !== 'friends') throw forbidden('هذا الحساب خاص');
+  return { t, rel, ok: audienceAllows(pr.activity, rel) };
+}
+/** GET /users/:id/saved → الأعمال التي يتابعها/حفظها العضو */
+GET('/users/:id/saved', 'optional', ({ params, user }) => {
+  const { t, ok } = activityTarget(params, user);
+  if (!ok) return { series: [] };
+  const lib = db.libraries[t.id] || {};
+  return { series: (lib.followed || []).map((x) => seriesById(String(x))).filter((x) => x && !isHidden(x.id)).map(seriesPublic) };
+});
+/** GET /users/:id/ratings → تقييمات العضو [{series, rating}] */
+GET('/users/:id/ratings', 'optional', ({ params, user }) => {
+  const { t, ok } = activityTarget(params, user);
+  if (!ok) return { ratings: [] };
+  const out = [];
+  for (const [sid, m] of Object.entries(db.ratings || {})) {
+    if (!m || m[t.id] === undefined) continue;
+    const s = seriesById(sid); if (!s || isHidden(s.id)) continue;
+    out.push({ series: seriesPublic(s), rating: m[t.id] });
+  }
+  return { ratings: out.slice(0, 200) };
+});
+/** GET /users/:id/comments → آخر تعليقات العضو على الأعمال */
+GET('/users/:id/comments', 'optional', ({ params, user }) => {
+  const { t, ok } = activityTarget(params, user);
+  if (!ok) return { comments: [] };
+  const out = db.comments.filter((c) => c.user_id === t.id && c.scope === 'series').sort((a, b) => b.at - a.at).slice(0, 50)
+    .map((c) => { const s = seriesById(String(c.ref)); return s && !isHidden(s.id) ? { id: c.id, text: c.text, at: c.at, episode: c.ep || null, series: seriesPublic(s) } : null; })
+    .filter(Boolean);
+  return { comments: out };
+});
+
+/** GET /users/:id/lists → القوائم العامة لعضو (صاحب الحساب يرى كل قوائمه). تحترم الحظر وخصوصية الحساب ونطاق «النشاط» */
+GET('/users/:id/lists', 'optional', ({ params, user }) => {
+  const t = params.id === 'me' && user ? userById(user.id) : userById(params.id);
+  if (!t || t.deleted) throw notFound('المستخدم غير موجود');
+  const vid = user ? user.id : '';
+  if (vid && vid !== t.id) {
+    if (hasBlocked(t.id, vid)) throw notFound('المستخدم غير موجود');
+    if (hasBlocked(vid, t.id)) throw forbidden('لقد حظرت هذا المستخدم');
+  }
+  const rel = relationOf(vid, t.id); const pr = privacyOf(t);
+  if (pr.private_account && rel !== 'self' && rel !== 'friends') throw forbidden('هذا الحساب خاص');
+  if (!audienceAllows(pr.activity, rel)) return { lists: [] };
+  const lib = db.libraries[t.id] || {};
+  const lists = (Array.isArray(lib.lists) ? lib.lists : [])
+    .filter((l) => l && (l.is_public || rel === 'self'))
+    .map((l) => ({
+      id: l.id, name: l.name, is_public: !!l.is_public, items: l.items || [],
+      series: (l.items || []).map((x) => seriesById(String(x))).filter((x) => x && !isHidden(x.id)).map(seriesPublic),
+    }));
+  return { lists };
+});
 GET('/users/:id/friends', 'optional', ({ params, user }) => peopleList(friendIds(listTarget(params.id, user).id), user));
 GET('/users/:id/followers', 'optional', ({ params, user }) => peopleList(followerIds(listTarget(params.id, user).id), user));
 GET('/users/:id/following', 'optional', ({ params, user }) => peopleList(followingIds(listTarget(params.id, user).id), user));
@@ -3699,7 +3955,8 @@ POST('/activity/events', 'user', ({ user, body }) => {
   lazySave();
   return { ok: true };
 });
-/** POST /watch/progress {series_id, episode_key, position_ms, duration_ms} */
+/** POST /watch/progress {series_id, episode_key, position_ms, duration_ms, tz_offset_min?}
+ *  المصدر الوحيد لوقت المشاهدة والحلقات المكتملة والأختام والسلاسل. يردّ بالأختام الجديدة {new_stamps:[ids]}. */
 POST('/watch/progress', 'user', ({ user, body }) => {
   const sid = str(body.series_id, 60);
   if (!sid) throw bad('series_id مطلوب');
@@ -3710,8 +3967,11 @@ POST('/watch/progress', 'user', ({ user, body }) => {
   const mine = db.watch[user.id] = db.watch[user.id] || {};
   const k = sid + ':' + key; const prev = mine[k];
   mine[k] = { series_id: sid, episode_key: key, position_ms: pos, duration_ms: dur, updated_at: t };
+  const ws = wstatsOf(user);
+  if (body.tz_offset_min !== undefined) ws.tz = clampTz(body.tz_offset_min);
+  const tz = clampTz(ws.tz);
+  const ep = (db.episodes[sid] || []).find((e) => e.season * 10000 + e.number === key); // الحلقة يجب أن تكون موجودة فعلاً على السيرفر
   // رصيد الثواني: تقدّم الموضع منذ النداء السابق، لا يتجاوز الزمن الفعلي المنقضي (×1.25 + ثانيتان) ولا الحد الأقصى.
-  // أول نداء عن حلقة يُحتسب بحد 30 ثانية (قد يكون المستخدم استأنف من منتصفها). الرجوع للخلف/إعادة المشاهدة يبدأ رصيداً جديداً.
   let credit;
   if (!prev) credit = Math.min(pos, WATCH_FIRST_CREDIT_MS);
   else {
@@ -3719,18 +3979,41 @@ POST('/watch/progress', 'user', ({ user, body }) => {
     credit = Math.min(delta, Math.max(0, t - (prev.updated_at || 0)) * 1.25 + 2000);
   }
   credit = Math.max(0, Math.min(credit, WATCH_MAX_CREDIT_MS));
-  const ws = wstatsOf(user);
-  if (credit > 0) ws.secs[sid] = (Number(ws.secs[sid]) || 0) + credit / 1000;
-  let newChapter = false;
-  if (dur > 0 && pos >= dur * WATCH_DONE_RATIO && key > 0) {
-    const done = Array.isArray(ws.done[sid]) ? ws.done[sid] : (ws.done[sid] = []);
-    if (!done.includes(key) && done.length < WATCH_DONE_KEEP) { done.push(key); newChapter = true; }
+  // سقف عام لكل المستخدم: لا يتجاوز رصيده 1.25 ثانية لكل ثانية حقيقية مهما تعدّدت الحلقات أو النداءات
+  if (!ws.bank_t) { ws.bank_t = t; ws.bank = WATCH_FIRST_CREDIT_MS; }
+  ws.bank = Math.min(WATCH_MAX_CREDIT_MS, (Number(ws.bank) || 0) + Math.max(0, t - ws.bank_t) * 1.25); ws.bank_t = t;
+  credit = ep ? Math.min(credit, ws.bank) : 0;
+  ws.bank -= credit;
+  if (!isObj(ws.eps)) ws.eps = {};
+  if (!isObj(ws.dsecs)) ws.dsecs = {};
+  if (!isObj(ws.dchap)) ws.dchap = {};
+  const day = dayKeyAt(t, tz);
+  if (credit > 0) {
+    ws.secs[sid] = (Number(ws.secs[sid]) || 0) + credit / 1000;
+    ws.eps[k] = (Number(ws.eps[k]) || 0) + credit;
+    ws.dsecs[day] = (Number(ws.dsecs[day]) || 0) + credit / 1000;
+    if (new Date(t + tz * 60000).getUTCHours() < 5) ws.night_secs = n0(ws.night_secs) + credit / 1000;
   }
+  let newChapter = false;
+  if (ep && dur > 0 && pos >= dur * WATCH_DONE_RATIO && key > 0) {
+    const refMs = ep.duration > 0 ? ep.duration * 60000 : Math.max(dur, STAMP_EP_MIN_UNKNOWN_MS);
+    const watchedMs = Number(ws.eps[k]) || 0;
+    const done = Array.isArray(ws.done[sid]) ? ws.done[sid] : (ws.done[sid] = []);
+    if (!done.includes(key) && done.length < WATCH_DONE_KEEP && watchedMs >= refMs * STAMP_EP_MIN_RATIO) {
+      done.push(key); newChapter = true; delete ws.eps[k];
+      ws.dchap[day] = n0(ws.dchap[day]) + 1;
+      if (ws.dchap[day] > n0(ws.best_day)) ws.best_day = ws.dchap[day];
+    }
+  }
+  // تقليم السجلات الطويلة
+  const epKeys = Object.keys(ws.eps); if (epKeys.length > 300) for (const x of epKeys.slice(0, epKeys.length - 300)) delete ws.eps[x];
+  for (const m of [ws.dsecs, ws.dchap]) { const ks = Object.keys(m).sort(); if (ks.length > STAMP_DAYS_KEEP) for (const x of ks.slice(0, ks.length - STAMP_DAYS_KEEP)) delete m[x]; }
   user.watch_secs = activityTotals(user).secs; // يغذّي الأصفر (100 ساعة)
+  const fresh = grantStamps(user);
   const keys = Object.keys(mine);
   if (keys.length > 3000) for (const x of keys.sort((a, b) => mine[a].updated_at - mine[b].updated_at).slice(0, keys.length - 3000)) delete mine[x];
-  if (newChapter) save(); else lazySave(); // إكمال حلقة يُحفظ فوراً؛ بقية النداءات مؤجَّلة
-  return { ok: true };
+  if (newChapter || fresh.length) save(); else lazySave(); // إكمال حلقة أو ختم جديد يُحفظ فوراً
+  return { ok: true, new_stamps: fresh };
 });
 /** POST /activity/download {series_id, episode_key} — حلقة اكتمل تحميلها على جهاز العضو */
 POST('/activity/download', 'user', ({ user, body }) => {
@@ -4211,12 +4494,14 @@ async function createBroadcast({ body, files }) {
   const f = ((files && (files.image || files.file || files.images)) || [])[0];
   const image = f ? saveImage(f) : safeUrl(body.image);
   const headsUp = bool(body.heads_up !== undefined ? body.heads_up : body.headsUp); // إظهاره كإشعار منبثق فوق الهاتف
+  // الإشعار دائماً لكل الأعضاء — لا يوجد إرسال لأشخاص محددين (يُتجاهل أي user_ids يصل في الطلب).
   const b = { id: uid('b'), title, body: text, image, series_id: sid, heads_up: headsUp, at: now() };
   db.broadcasts.push(b); save();
   // Push فوري (FCM) بعد الحفظ فقط، وللمنبثقة فقط؛ الفشل لا يفشل الطلب أبداً.
   if (headsUp) {
-    try { await sendFcmBroadcast({ title, body: text, seriesId: sid, notificationId: 'bc_' + b.id }); }
-    catch (e) { console.error('FCM send failed:', String(e && e.message || e).slice(0, 300)); }
+    try {
+      await sendFcmBroadcast({ title, body: text, seriesId: sid, notificationId: 'bc_' + b.id });
+    } catch (e) { console.error('FCM send failed:', String(e && e.message || e).slice(0, 300)); }
   }
   return { id: b.id, title, body: text, image: image ? absUrl(image) : '', series_id: sid, heads_up: headsUp, created_at: rel(b.at) };
 }
@@ -4230,7 +4515,15 @@ function deleteBroadcast({ params }) {
 POST('/admin/notifications', 'admin', createBroadcast);
 POST('/admin/broadcasts', 'admin', createBroadcast);
 DEL('/admin/notifications/:id', 'admin', deleteBroadcast);
-GET('/admin/push/status', 'admin', () => ({ configured: pushConfigured() }));
+GET('/admin/push/status', 'admin', () => {
+  const withDev = db.users.filter((u) => !u.deleted && Array.isArray(u.devices) && u.devices.length);
+  return { configured: pushConfigured(), users_with_devices: withDev.length, devices: withDev.reduce((n, u) => n + u.devices.length, 0) };
+});
+/** أجهزة عضو معيّن (للتحقق من أن إشعاراته ستصله): آخر 6 أحرف من كل رمز فقط */
+GET('/admin/users/:id/devices', 'admin', ({ params }) => {
+  const u = userById(params.id); if (!u) throw notFound('العضو غير موجود');
+  return { devices: (u.devices || []).map((d) => ({ platform: d.platform, at: d.at, token_tail: String(d.token).slice(-6) })) };
+});
 DEL('/admin/broadcasts/:id', 'admin', deleteBroadcast);
 POST('/admin/broadcasts/:id/delete', 'admin', deleteBroadcast);
 
@@ -5291,8 +5584,12 @@ async function handle(req, res) {
   const { body, files } = await parseRequest(req, MAX_JSON);
   const ctx = { req, res, params, q, body, files, user: ident.user, admin: ident.admin, ip: clientIp(req) };
   const out = await r.handler(ctx);
-  return send(res, 200, out === undefined ? { ok: true } : out);
+  // مسارات المحتوى العامة (بلا مستخدم): تخزين مؤقت قصير على الحافة (CDN/Vercel) يخفّف الحمل؛ تعديلات الأدمن تظهر خلال ~20 ثانية
+  const extra = (req.method === 'GET' && r.auth === 'none' && !req.headers.authorization && PUBLIC_CACHEABLE.test(p))
+    ? { 'Cache-Control': 'public, max-age=0, s-maxage=20, stale-while-revalidate=60', Vary: 'Authorization' } : undefined;
+  return send(res, 200, out === undefined ? { ok: true } : out, extra);
 }
+const PUBLIC_CACHEABLE = /^\/(home|catalog\/[^/]+|genres\/[^/]+|news|news\/[^/]+|series\/[^/]+\/related)\/?$/;
 
 function onRequest(req, res) {
   handle(req, res).catch((e) => {
@@ -5322,7 +5619,9 @@ function banner() {
 
 // ───────── التشغيل: خادم دائم (Termux/VPS) أو دالة Serverless (Vercel) ─────────
 let bootP = null;
-const boot = () => bootP || (bootP = loadDb().catch((e) => { bootP = null; throw e; }));
+// إصلاح بطء الإقلاع البارد: بعد التحميل الكامل البيانات طازجة، فنؤجّل استطلاع meta الأول
+// (رحلة شبكة زائدة في أول GET) — الطلبات غير GET ما زالت تفرض المزامنة (force) كما كانت.
+const boot = () => bootP || (bootP = loadDb().then(() => { lastSync = now(); }).catch((e) => { bootP = null; throw e; }));
 
 /** معالج Vercel: module.exports. ينتظر حفظ التعديلات في Neon قبل إنهاء الردّ كي لا تضيع عند تجميد الدالة */
 async function vercelHandler(req, res) {
