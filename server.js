@@ -2797,13 +2797,38 @@ GET('/library', 'user', ({ user }) => {
   }
   return {
     followed: lib.followed.map(seriesById).filter((s) => s && !isHidden(s.id)).map(seriesPublic),
-    lists: lib.lists.map((l) => ({ id: l.id, name: l.name, is_public: !!l.is_public, items: l.items })),
+    lists: lib.lists.map((l) => ({
+      id: l.id, name: l.name, is_public: !!l.is_public, items: l.items,
+      series: l.items.map(seriesById).filter((s) => s && !isHidden(s.id)).map(seriesPublic),
+    })),
     history,
   };
 });
+/** حالة مكتبة الحساب كاملة (المتابعات، المفضلة، المشاهدة لاحقاً، التقدّم، مواضع الحلقات).
+ *  تُحفظ كلها داخل حساب المستخدم على السيرفر؛ تحميلات الحلقات وحدها تبقى على الهاتف. */
+GET('/library/state', 'user', ({ user }) => {
+  const lib = bridgeLib(user.id);
+  const watch = {};
+  for (const w of Object.values(db.watch[user.id] || {})) {
+    if (!isObj(w) || !w.series_id) continue;
+    (watch[w.series_id] = watch[w.series_id] || {})[w.episode_key] = { p: w.position_ms, d: w.duration_ms, t: w.updated_at };
+  }
+  return {
+    followed: lib.followed.slice(), favorites: lib.favorites.slice(), watchlist: lib.watchlist.slice(),
+    progress: isObj(lib.progress) ? lib.progress : {}, watch, server_time: now(),
+  };
+});
 POST('/library/sync', 'user', ({ user, body }) => {
-  const lib = getLibrary(user.id);
-  if (Array.isArray(body.followed_series)) lib.followed = uniq(body.followed_series.map((x) => str(x, 60)).filter(Boolean)).slice(0, 2000);
+  const lib = bridgeLib(user.id);
+  // merge=true: أول مزامنة من جهاز (أو بيانات ضيف): اتحاد لا استبدال، فلا يمسح جهاز نظيف ما في الحساب.
+  const merge = body.merge === true;
+  const setIds = (field, arr) => {
+    const ids = uniq(arr.map((x) => str(x, 60)).filter(Boolean)).slice(0, 2000);
+    lib[field] = merge ? uniq([...ids, ...(Array.isArray(lib[field]) ? lib[field] : [])]).slice(0, 2000) : ids;
+  };
+  if (Array.isArray(body.followed_series)) setIds('followed', body.followed_series);
+  if (Array.isArray(body.favorites)) setIds('favorites', body.favorites);
+  if (Array.isArray(body.watchlist)) setIds('watchlist', body.watchlist);
   if (isObj(body.read_chapters)) {
     // دمج (اتحاد) لا استبدال: جهاز جديد/نظيف لا يمسح ما سجّله السيرفر
     if (!isObj(lib.read_chapters)) lib.read_chapters = {};
@@ -2814,8 +2839,37 @@ POST('/library/sync', 'user', ({ user, body }) => {
     }
   }
   if (isObj(body.progress)) {
-    lib.progress = {};
-    for (const [k, v] of Object.entries(body.progress).slice(0, 2000)) if (isObj(v)) lib.progress[str(k, 60)] = { c: toInt(v.c, 1), p: toInt(v.p, 1), t: toInt(v.t, 1) };
+    const prev = isObj(lib.progress) ? lib.progress : {};
+    const next = merge ? { ...prev } : {};
+    for (const [k, v] of Object.entries(body.progress).slice(0, 2000)) {
+      const sid = str(k, 60);
+      if (isObj(v) && !(merge && next[sid])) next[sid] = { c: toInt(v.c, 1), p: toInt(v.p, 1), t: toInt(v.t, 1) };
+    }
+    lib.progress = next;
+  }
+  // مواضع الحلقات: يُحتفظ بالأحدث وقتاً لكل حلقة (لا تُحتسب كوقت مشاهدة؛ وقت المشاهدة يأتي من /watch/progress)
+  const mine = db.watch[user.id] = db.watch[user.id] || {};
+  if (isObj(body.watch)) {
+    let n = 0;
+    for (const [sidRaw, eps] of Object.entries(body.watch)) {
+      if (!isObj(eps)) continue;
+      const sid = str(sidRaw, 60);
+      for (const [kRaw, w] of Object.entries(eps)) {
+        if (++n > 3000) break;
+        const key = toInt(kRaw, 0); if (!isObj(w) || key <= 0) continue;
+        const t = Math.max(0, toInt(w.t, 0)); const k = sid + ':' + key;
+        if (mine[k] && (mine[k].updated_at || 0) >= t) continue;
+        mine[k] = { series_id: sid, episode_key: key, position_ms: Math.max(0, toInt(w.p, 0)), duration_ms: Math.max(0, toInt(w.d, 0)), updated_at: t || now() };
+      }
+    }
+  }
+  // حذف صريح من «أكمل المشاهدة»: "sid:key" لحلقة أو "sid:*" لمسلسل كامل
+  if (Array.isArray(body.watch_clear)) {
+    for (const item of body.watch_clear.slice(0, 500)) {
+      const [sid, key] = String(item).split(':');
+      if (!sid) continue;
+      for (const k of Object.keys(mine)) if (mine[k].series_id === sid && (key === '*' || String(mine[k].episode_key) === key)) delete mine[k];
+    }
   }
   if (isObj(body.reading_seconds)) {
     // أكبر قيمة لكل مسلسل (لا تنقص أبداً بسبب جهاز جديد)
@@ -2844,7 +2898,35 @@ POST('/library/lists/:id/items', 'user', ({ user, params, body }) => {
   if (!l) throw notFound('القائمة غير موجودة');
   const sid = str(body.series_id, 60);
   if (!seriesById(sid)) throw bad('العمل غير موجود');
-  if (!l.items.includes(sid)) l.items.push(sid);
+  if (l.items.length >= 500 && !l.items.includes(sid)) throw bad('وصلت للحد الأقصى من الأعمال في القائمة');
+  if (!l.items.includes(sid)) l.items.unshift(sid);
+  save();
+  return { ok: true, items: l.items };
+});
+/** تعديل قائمة: الاسم و/أو عامة/خاصة */
+POST('/library/lists/:id/update', 'user', ({ user, params, body }) => {
+  const l = getLibrary(user.id).lists.find((x) => x.id === params.id);
+  if (!l) throw notFound('القائمة غير موجودة');
+  if (body.name != null) { const n = str(body.name, 60); if (!n) throw bad('اسم القائمة مطلوب'); l.name = n; }
+  if (body.is_public != null) l.is_public = bool(body.is_public);
+  save();
+  return { ok: true, id: l.id, name: l.name, is_public: !!l.is_public };
+});
+/** حذف قائمة كاملة (الأعمال نفسها لا تُحذف) */
+POST('/library/lists/:id/delete', 'user', ({ user, params }) => {
+  const lib = getLibrary(user.id);
+  const i = lib.lists.findIndex((x) => x.id === params.id);
+  if (i < 0) throw notFound('القائمة غير موجودة');
+  lib.lists.splice(i, 1);
+  save();
+  return { ok: true };
+});
+/** إزالة عمل من قائمة */
+POST('/library/lists/:id/items/remove', 'user', ({ user, params, body }) => {
+  const l = getLibrary(user.id).lists.find((x) => x.id === params.id);
+  if (!l) throw notFound('القائمة غير موجودة');
+  const sid = str(body.series_id, 60);
+  l.items = l.items.filter((x) => x !== sid);
   save();
   return { ok: true, items: l.items };
 });
