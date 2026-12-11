@@ -267,7 +267,7 @@ function emptyDb() {
     series: [], episodes: {}, news: [], posts: [], comments: [], users: [], ratings: {}, libraries: {},
     broadcasts: [], chats: [], groups: [], resets: {},
     friendships: [], friend_requests: [], follows: [], watch: {}, activity: { seen: {}, events: [], downloads: [] },
-    reports: [],
+    reports: [], community_lists: [],
   };
 }
 
@@ -750,7 +750,7 @@ function diffDocs(a, b) {
     Object.entries(a.resets || {}).map(([t, r]) => ({ _k: t, ...r })),
     Object.entries(b.resets || {}).map(([t, r]) => ({ _k: t, ...r })),
     (r) => r._k, (r) => { const o = stripSync(r); delete o._k; return o; });
-  for (const coll of ['news', 'posts', 'comments', 'broadcasts', 'chats', 'groups', 'reports']) {
+  for (const coll of ['news', 'posts', 'comments', 'broadcasts', 'chats', 'groups', 'reports', 'community_lists']) {
     diffList(coll, a[coll], b[coll], (e) => flatId(coll, e));
   }
   diffList('friendships', a.friendships, b.friendships, (e) => e.a + ':' + e.b);
@@ -772,7 +772,7 @@ function diffDocs(a, b) {
 function mongoDocsToDoc(all) {
   for (const k of Object.keys(all)) all[k] = (all[k] || []).filter((d) => !(d && d._deleted)); // تخطَّ التومبستون
   const strip = (d) => { const o = { ...d }; delete o._id; delete o._sync_ver; return o; };
-  const doc = { v: 1, secret: '', admin: {}, settings: {}, series: [], episodes: {}, news: [], posts: [], comments: [], users: [], ratings: {}, libraries: {}, broadcasts: [], chats: [], groups: [], resets: {}, friendships: [], friend_requests: [], follows: [], watch: {}, activity: { seen: {}, events: [], downloads: [] }, reports: [] };
+  const doc = { v: 1, secret: '', admin: {}, settings: {}, series: [], episodes: {}, news: [], posts: [], comments: [], users: [], ratings: {}, libraries: {}, broadcasts: [], chats: [], groups: [], resets: {}, friendships: [], friend_requests: [], follows: [], watch: {}, activity: { seen: {}, events: [], downloads: [] }, reports: [], community_lists: [] };
   const meta = (all.meta || [])[0];
   if (meta) {
     doc.v = meta.doc_version || 1;
@@ -799,7 +799,7 @@ function mongoDocsToDoc(all) {
     if (uid_ && k) (doc.watch[uid_] = doc.watch[uid_] || {})[k] = u;
   }
   for (const r of all.resets || []) doc.resets[r._id] = strip(r);
-  for (const name of ['news', 'posts', 'comments', 'broadcasts', 'chats', 'groups', 'reports']) doc[name] = (all[name] || []).map(strip);
+  for (const name of ['news', 'posts', 'comments', 'broadcasts', 'chats', 'groups', 'reports', 'community_lists']) doc[name] = (all[name] || []).map(strip);
   for (const name of ['friendships', 'friend_requests', 'follows']) doc[name] = (all[name] || []).map(strip);
   for (const s of all.activity_seen || []) { const u = strip(s); const uid_ = s.user_id; delete u.user_id; if (uid_) doc.activity.seen[uid_] = u; }
   doc.activity.events = (all.activity_events || []).map(strip);
@@ -809,7 +809,7 @@ function mongoDocsToDoc(all) {
 
 // بذرة Mongo من وثيقة كاملة: {collection: [{_id, ...doc}]} (للبذرة الأولى والاختبار).
 function docToMongoSeed(doc) {
-  const empty = { v: 1, secret: '', admin: {}, settings: {}, series: [], episodes: {}, news: [], posts: [], comments: [], users: [], ratings: {}, libraries: {}, broadcasts: [], chats: [], groups: [], resets: {}, friendships: [], friend_requests: [], follows: [], watch: {}, activity: { seen: {}, events: [], downloads: [] }, reports: [] };
+  const empty = { v: 1, secret: '', admin: {}, settings: {}, series: [], episodes: {}, news: [], posts: [], comments: [], users: [], ratings: {}, libraries: {}, broadcasts: [], chats: [], groups: [], resets: {}, friendships: [], friend_requests: [], follows: [], watch: {}, activity: { seen: {}, events: [], downloads: [] }, reports: [], community_lists: [] };
   const ops = diffDocs(empty, doc);
   const out = {};
   for (const op of ops) { if (op.op !== 'upsert') continue; (out[op.coll] = out[op.coll] || []).push({ _id: op.id, ...op.doc }); }
@@ -1906,9 +1906,9 @@ function normSubtitles(raw) {
   }
   return out;
 }
-/** معرّفات المشغلات الـ22 المسموحة في player_urls (مطابقة لـ PlayerRegistry في التطبيق) */
-const PLAYER_IDS = ['mp4plus', 'anafast', 'streamzo', 'anaplayer', 'vidmoly', 'arabhd', 'estream', 'vdesk', 'vidspeed', 'vidoba', 'cdnplus', 'ok.ru', 'youdbox', 'filemoon', 'mixdrop', 'fembed', 'voe', 'streamwish', 'vidshare', 'vidbm', 'extreamnow', 'ryderjet', 'hgcloud', 'ghbrisk'];
-const PLAYER_LABELS = { mp4plus: 'MP4Plus', anafast: 'AnaFast', streamzo: 'Streamzo', anaplayer: 'AnaPlayer', vidmoly: 'VidMoly', arabhd: 'Arab HD', estream: 'estream', vdesk: 'VDesk', vidspeed: 'VidSpeed', vidoba: 'Vidoba', cdnplus: 'CDNPlus', 'ok.ru': 'OK.ru', youdbox: 'Youdbox', filemoon: 'FileMoon', mixdrop: 'MixDrop', fembed: 'Fembed', voe: 'VOE', streamwish: 'StreamWish', vidshare: 'VidShare', vidbm: 'VidBM', extreamnow: 'ExtreamNow', ryderjet: 'Ryderjet', hgcloud: 'HGCloud', ghbrisk: 'Ghbrisk' };
+/** معرّفات المشغلات الـ27 المسموحة في player_urls (مطابقة لـ PlayerRegistry في التطبيق) */
+const PLAYER_IDS = ['mp4plus', 'anafast', 'streamzo', 'anaplayer', 'vidmoly', 'arabhd', 'estream', 'okhd', 'film77', 'cimanow', 'vdesk', 'vidspeed', 'vidoba', 'cdnplus', 'ok.ru', 'youdbox', 'filemoon', 'mixdrop', 'fembed', 'voe', 'streamwish', 'vidshare', 'vidbm', 'extreamnow', 'ryderjet', 'hgcloud', 'ghbrisk'];
+const PLAYER_LABELS = { mp4plus: 'MP4Plus', anafast: 'AnaFast', streamzo: 'Streamzo', anaplayer: 'AnaPlayer', vidmoly: 'VidMoly', arabhd: 'Arab HD', estream: 'estream', okhd: 'OKHD', film77: 'Film77', cimanow: 'Cima Now', vdesk: 'VDesk', vidspeed: 'VidSpeed', vidoba: 'Vidoba', cdnplus: 'CDNPlus', 'ok.ru': 'OK.ru', youdbox: 'Youdbox', filemoon: 'FileMoon', mixdrop: 'MixDrop', fembed: 'Fembed', voe: 'VOE', streamwish: 'StreamWish', vidshare: 'VidShare', vidbm: 'VidBM', extreamnow: 'ExtreamNow', ryderjet: 'Ryderjet', hgcloud: 'HGCloud', ghbrisk: 'Ghbrisk' };
 /** يطبّع خريطة player_urls: مفاتيح من القائمة المسموحة فقط وقيم http(s) صالحة (safeUrl).
     غياب الحقل في التحديث الجزئي يُبقي القيمة السابقة (مثل doodstream_url). */
 function normPlayerUrls(raw, prev) {
@@ -2680,6 +2680,21 @@ GET('/series/:id/episodes', 'none', ({ params, ip, q }) => {
   if (lim > 0) list = list.slice(0, Math.min(lim, 500));
   return list.map(episodePublic);
 });
+// ── أحدث الحلقات عبر كل المسلسلات (أُضيف 2026-12-10 — التطبيق يعرض قسم «أحدث الحلقات»
+//    من /home لكن لم يكن فيه مسار مستقل لقائمة حلقات) ──
+GET('/episodes/latest', 'none', ({ q }) => {
+  const sinceMs = parseInt(q.since, 10) || 0;
+  const all = [];
+  for (const s of visibleSeries()) {
+    for (const e of db.episodes[s.id] || []) {
+      if (!e.added_at) continue;
+      if (sinceMs && e.added_at < sinceMs) continue;
+      all.push({ ...episodePublic(e), series_id: s.id, series_title: s.title, added_at: e.added_at });
+    }
+  }
+  all.sort((a, b) => b.added_at - a.added_at);
+  return pageList(all, q, 20);
+});
 GET('/series/:id/related', 'none', ({ params, q }) => {
   const s = seriesById(params.id);
   if (!s) throw notFound('العمل غير موجود');
@@ -3050,10 +3065,168 @@ DEL('/library/lists/:id', 'user', ({ user, params }) => {
 });
 
 // ════════════════════════════════════════════════════════════════════════
+//  [6ج] قوائم المجتمع العامة: /community/lists  (أُضيفت 2026-12-10 —
+//  التطبيق جاهز لها بنموذج CommunityList مع toJson/fromJson لكنها كانت
+//  محلية فقط في الهاتف، والسيرفر لم يكن فيه أي مسار لها)
+// ════════════════════════════════════════════════════════════════════════
+/** ترقيم صفحات لقوائم ليست مسلسلات (paginate يمرّر seriesPublic فلا يصلح إلا للمسلسلات) */
+function pageList(list, q, defLimit) {
+  const page = Math.max(1, toInt(q.page, 1));
+  const limit = clamp(toInt(q.limit, defLimit || 20), 1, 100);
+  return { items: list.slice((page - 1) * limit, page * limit), page, limit, total: list.length };
+}
+const communityLists = () => (db.community_lists || (db.community_lists = []));
+function communityListPublic(l, viewer) {
+  return {
+    id: l.id, owner_id: l.owner_id, owner_name: l.owner_name, title: l.title,
+    description: l.description || '', topics: l.topics || [], is_public: !!l.is_public,
+    items: (l.items || []).map((x) => ({ series_id: x.series_id, note: x.note || '', added_at: x.added_at || 0 })),
+    followers: (l.followed_by || []).length, copies: l.copies || 0,
+    featured: !!l.featured, hidden: !!l.hidden,
+    comments: (l.comments || []).map((c) => ({ id: c.id, author: c.author || '', author_id: c.author_id || '', text: c.text || '', created_at: rel(c.at), created_ts: c.at })),
+    suggestions: (l.suggestions || []).map((s) => ({ title: s.title || '', series_id: s.series_id || '', status: s.status || 'pending', by: s.by || '', by_name: s.by_name || '', created_at: rel(s.at), created_ts: s.at })),
+    mine: !!(viewer && l.owner_id === viewer.id),
+    followed: !!(viewer && (l.followed_by || []).includes(viewer.id)),
+    created_at: rel(l.at), created_ts: l.at,
+  };
+}
+function findCommunityList(id, viewer) {
+  const l = communityLists().find((x) => x.id === id);
+  if (!l) throw notFound('القائمة غير موجودة');
+  if (l.hidden && !(viewer && viewer.id === l.owner_id)) throw notFound('القائمة غير موجودة');
+  if (!l.is_public && !(viewer && viewer.id === l.owner_id)) throw notFound('القائمة غير موجودة');
+  return l;
+}
+/** تصفّح القوائم العامة (?topic= ?owner_id= ?featured=true ?sort=newest|popular) */
+GET('/community/lists', 'optional', ({ q, user }) => {
+  let list = communityLists().filter((l) => !l.hidden && l.is_public);
+  if (q.topic) list = list.filter((l) => (l.topics || []).includes(q.topic));
+  if (q.owner_id) list = list.filter((l) => l.owner_id === q.owner_id);
+  if (q.featured === 'true') list = list.filter((l) => l.featured);
+  list = list.slice();
+  if (q.sort === 'newest') list.sort((a, b) => (b.at || 0) - (a.at || 0));
+  else list.sort((a, b) => (((b.followed_by || []).length + (b.copies || 0)) - ((a.followed_by || []).length + (a.copies || 0))));
+  return pageList(list.map((l) => communityListPublic(l, user)), q);
+});
+GET('/community/lists/:id', 'optional', ({ params, user }) => communityListPublic(findCommunityList(params.id, user), user));
+GET('/users/:id/community-lists', 'optional', ({ params, q, user }) => {
+  const list = communityLists().filter((l) => l.owner_id === params.id && !l.hidden && (l.is_public || (user && user.id === params.id)));
+  return pageList(list.slice().sort((a, b) => (b.at || 0) - (a.at || 0)).map((l) => communityListPublic(l, user)), q);
+});
+POST('/community/lists', 'user', ({ user, body }) => {
+  const title = str(body.title, 80);
+  if (!title) throw bad('اسم القائمة مطلوب');
+  if (communityLists().filter((x) => x.owner_id === user.id).length >= 20) throw bad('وصلت إلى حد 20 قائمة');
+  const items = Array.isArray(body.items) ? body.items.slice(0, 100).map((x) => ({ series_id: String(x.series_id || x.id || ''), note: str(x.note, 200), added_at: now() })).filter((x) => x.series_id && seriesById(x.series_id)) : [];
+  const l = {
+    id: uid('cl'), owner_id: user.id, owner_name: user.name || 'عضو', title,
+    description: str(body.description, 500),
+    topics: Array.isArray(body.topics) ? body.topics.map((t) => str(t, 30)).filter(Boolean).slice(0, 10) : [],
+    is_public: body.is_public !== false, items, followed_by: [], copies: 0,
+    featured: false, hidden: false, comments: [], suggestions: [], at: now(),
+  };
+  communityLists().unshift(l); save();
+  return communityListPublic(l, user);
+});
+PUT('/community/lists/:id', 'user', ({ user, params, body }) => {
+  const l = communityLists().find((x) => x.id === params.id);
+  if (!l) throw notFound('القائمة غير موجودة');
+  if (l.owner_id !== user.id) throw forbidden('ليست قائمتك');
+  if (body.title !== undefined) { const t = str(body.title, 80); if (!t) throw bad('اسم القائمة فارغ'); l.title = t; }
+  if (body.description !== undefined) l.description = str(body.description, 500);
+  if (Array.isArray(body.topics)) l.topics = body.topics.map((t) => str(t, 30)).filter(Boolean).slice(0, 10);
+  if (body.is_public !== undefined) l.is_public = !!body.is_public;
+  save();
+  return communityListPublic(l, user);
+});
+DEL('/community/lists/:id', 'user', ({ user, params }) => {
+  const l = communityLists().find((x) => x.id === params.id);
+  if (!l) throw notFound('القائمة غير موجودة');
+  if (l.owner_id !== user.id) throw forbidden('ليست قائمتك');
+  db.community_lists = communityLists().filter((x) => x.id !== params.id); save();
+  return { ok: true };
+});
+POST('/community/lists/:id/items', 'user', ({ user, params, body }) => {
+  const l = communityLists().find((x) => x.id === params.id);
+  if (!l) throw notFound('القائمة غير موجودة');
+  if (l.owner_id !== user.id) throw forbidden('ليست قائمتك');
+  const sid = str(body.series_id, 60);
+  if (!sid || !seriesById(sid)) throw notFound('العمل غير موجود');
+  if ((l.items || []).length >= 100) throw bad('وصلت القائمة إلى حد 100 عمل');
+  if ((l.items || []).some((x) => x.series_id === sid)) throw bad('العمل موجود في القائمة أصلاً');
+  l.items = [...(l.items || []), { series_id: sid, note: str(body.note, 200), added_at: now() }]; save();
+  return communityListPublic(l, user);
+});
+POST('/community/lists/:id/items/remove', 'user', ({ user, params, body }) => {
+  const l = communityLists().find((x) => x.id === params.id);
+  if (!l) throw notFound('القائمة غير موجودة');
+  if (l.owner_id !== user.id) throw forbidden('ليست قائمتك');
+  const sid = str(body.series_id, 60);
+  l.items = (l.items || []).filter((x) => x.series_id !== sid); save();
+  return communityListPublic(l, user);
+});
+POST('/community/lists/:id/follow', 'user', ({ user, params }) => {
+  const l = findCommunityList(params.id, user);
+  l.followed_by = l.followed_by || [];
+  const i = l.followed_by.indexOf(user.id);
+  if (i >= 0) l.followed_by.splice(i, 1); else l.followed_by.push(user.id);
+  save();
+  return communityListPublic(l, user);
+});
+POST('/community/lists/:id/copy', 'user', ({ user, params }) => {
+  const l = findCommunityList(params.id, user);
+  const lib = getLibrary(user.id);
+  const copy = { id: uid('l'), name: l.title, is_public: false, items: (l.items || []).map((x) => x.series_id) };
+  lib.lists.push(copy);
+  l.copies = (l.copies || 0) + 1; save();
+  return { ok: true, list: copy, copies: l.copies };
+});
+POST('/community/lists/:id/comments', 'user', ({ user, params, body }) => {
+  const l = findCommunityList(params.id, user);
+  const text = str(body.text, 1000);
+  if (!text) throw bad('اكتب تعليقاً');
+  l.comments = l.comments || [];
+  l.comments.push({ id: uid('cm'), author: user.name || 'عضو', author_id: user.id, text, at: now() });
+  save();
+  return communityListPublic(l, user);
+});
+POST('/community/lists/:id/suggest', 'user', ({ user, params, body }) => {
+  const l = findCommunityList(params.id, user);
+  const title = str(body.title, 120);
+  const sid = str(body.series_id, 60);
+  if (!title && !sid) throw bad('حدّد العمل المقترح');
+  if (sid && !seriesById(sid)) throw notFound('العمل غير موجود');
+  l.suggestions = l.suggestions || [];
+  l.suggestions.push({ title: title || '', series_id: sid || '', status: 'pending', by: user.id, by_name: user.name || 'عضو', at: now() });
+  save();
+  return communityListPublic(l, user);
+});
+GET('/admin/community-lists', 'admin', ({ q }) => {
+  const list = communityLists().slice().sort((a, b) => (b.at || 0) - (a.at || 0));
+  return pageList(list.map((l) => communityListPublic(l, null)), q);
+});
+POST('/admin/community-lists/:id/moderate', 'admin', ({ params, body }) => {
+  const l = communityLists().find((x) => x.id === params.id);
+  if (!l) throw notFound('القائمة غير موجودة');
+  if (body.featured !== undefined) l.featured = !!body.featured;
+  if (body.hidden !== undefined) l.hidden = !!body.hidden;
+  save();
+  return communityListPublic(l, null);
+});
+DEL('/admin/community-lists/:id', 'admin', ({ params }) => {
+  if (!communityLists().some((x) => x.id === params.id)) throw notFound('القائمة غير موجودة');
+  db.community_lists = communityLists().filter((x) => x.id !== params.id); save();
+  return { ok: true };
+});
+
+// ════════════════════════════════════════════════════════════════════════
 //  [7] المنشورات: /posts
 // ════════════════════════════════════════════════════════════════════════
 function postPublic(p, viewer) {
-  const a = authorInfo(p.author_id, 'مشاهد');
+  // منشور مجتمع: يُعرض باسم الحساب المخصّص المخزّن على المنشور نفسه (أُضيف في الدمج 2026-12-10)
+  const a = p.community
+    ? { author: p.author_name || 'مشاهد', author_id: p.author_id, badge: p.author_badge || 'none', author_avatar: absUrl(p.author_avatar || '') }
+    : authorInfo(p.author_id, 'مشاهد');
   const rx = {};
   for (const [k, v] of Object.entries(p.base_reactions || {})) rx[k] = v;
   for (const r of Object.values(p.reactions || {})) rx[r] = (rx[r] || 0) + 1;
@@ -4293,7 +4466,7 @@ DEL('/admin/news/:id', 'admin', ({ params }) => {
 
 // ───────── المنشورات ─────────
 GET('/admin/posts', 'admin', () => db.posts.slice().sort((a, b) => b.at - a.at).map((p) => ({ ...postPublic(p, null), author_banned: !postVisible(p) })));
-/** منشور رسمي باسم «فريق Sedhok» (JSON أو multipart مع images[]) */
+/** منشور رسمي باسم «فريق Sedhok» (JSON أو multipart مع images[]) — أو منشور مجتمع بحساب مخصّص */
 POST('/admin/posts', 'admin', ({ body, files }) => {
   const text = str(body.body ?? body.text, 5000);
   const imgs = (files.images || files['images[]'] || []).slice(0, 4).map(saveImage);
@@ -4301,7 +4474,19 @@ POST('/admin/posts', 'admin', ({ body, files }) => {
   const poll = buildPoll(body.poll);
   if (!text && !imgs.length && !urlImgs.length && !poll) throw bad('اكتب نصاً أو أرفق صورة');
   ensureTeamUser();
-  const p = { id: uid('adm'), author_id: 'u_team', tag: str(body.tag, 30), body: text, images: [...urlImgs, ...imgs], poll, reactions: {}, base_reactions: {}, at: now() };
+  // منشور مجتمع: يُنشر باسم حساب مخصّص بدل «فريق Sedhok» (أُضيف في الدمج 2026-12-10 — كان السيرفر يتجاهل هذه الحقول)
+  const community = body.community === true || body.community === 'true';
+  const p = {
+    id: uid('adm'),
+    author_id: community && str(body.author_id, 60) ? str(body.author_id, 60) : 'u_team',
+    tag: str(body.tag, 30), body: text, images: [...urlImgs, ...imgs], poll, reactions: {}, base_reactions: {}, at: now(),
+    ...(community ? {
+      community: true,
+      author_name: str(body.author, 60) || 'مشاهد',
+      author_badge: badgeKey(body.badge),
+      author_avatar: safeUrl(body.author_avatar) || '',
+    } : {}),
+  };
   db.posts.unshift(p); save();
   return postPublic(p, null);
 });
@@ -5247,8 +5432,8 @@ function episodesView(s){
   }
   load();
 }
-var PLAYER_IDS=['mp4plus','anafast','streamzo','anaplayer','vidmoly','arabhd','estream','vdesk','vidspeed','vidoba','cdnplus','ok.ru','youdbox','filemoon','mixdrop','fembed','voe','streamwish','vidshare','vidbm','extreamnow','ryderjet','hgcloud','ghbrisk'];
-var PLAYER_LABELS={mp4plus:'MP4Plus',anafast:'AnaFast',streamzo:'Streamzo',anaplayer:'AnaPlayer',vidmoly:'VidMoly',arabhd:'Arab HD',estream:'estream',vdesk:'VDesk',vidspeed:'VidSpeed',vidoba:'Vidoba',cdnplus:'CDNPlus','ok.ru':'OK.ru',youdbox:'Youdbox',filemoon:'FileMoon',mixdrop:'MixDrop',fembed:'Fembed',voe:'VOE',streamwish:'StreamWish',vidshare:'VidShare',vidbm:'VidBM',extreamnow:'ExtreamNow',ryderjet:'Ryderjet',hgcloud:'HGCloud',ghbrisk:'Ghbrisk'};
+var PLAYER_IDS=['mp4plus','anafast','streamzo','anaplayer','vidmoly','arabhd','estream','okhd','film77','cimanow','vdesk','vidspeed','vidoba','cdnplus','ok.ru','youdbox','filemoon','mixdrop','fembed','voe','streamwish','vidshare','vidbm','extreamnow','ryderjet','hgcloud','ghbrisk'];
+var PLAYER_LABELS={mp4plus:'MP4Plus',anafast:'AnaFast',streamzo:'Streamzo',anaplayer:'AnaPlayer',vidmoly:'VidMoly',arabhd:'Arab HD',estream:'estream',okhd:'OKHD',film77:'Film77',cimanow:'Cima Now',vdesk:'VDesk',vidspeed:'VidSpeed',vidoba:'Vidoba',cdnplus:'CDNPlus','ok.ru':'OK.ru',youdbox:'Youdbox',filemoon:'FileMoon',mixdrop:'MixDrop',fembed:'Fembed',voe:'VOE',streamwish:'StreamWish',vidshare:'VidShare',vidbm:'VidBM',extreamnow:'ExtreamNow',ryderjet:'Ryderjet',hgcloud:'HGCloud',ghbrisk:'Ghbrisk'};
 function epForm(s,e,done){
   var QS=['144p','320p','720p','1080p'];
   var fields=[{k:'thumb',label:'صورة الحلقة (اختياري)',type:'image'},{k:'season',label:'الموسم',type:'number'},{k:'number',label:'رقم الحلقة',type:'number'},
