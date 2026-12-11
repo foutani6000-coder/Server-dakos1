@@ -4883,8 +4883,25 @@ GET('/admin/backup', 'admin', () => {
   copy.users = copy.users.map(({ pass, ...u }) => u);
   return copy;
 });
-POST('/admin/restore', 'admin', ({ body }) => {
+POST('/admin/restore', 'admin', async ({ body }) => {
   if (!Array.isArray(body.series)) throw bad('نسخة احتياطية غير صالحة');
+  // ── حارس الاستعادة (إصلاح دائم لفقدان البيانات 2026-12-11) ──
+  // استعادة نسخة أقدم كانت تستبدل قاعدة البيانات كلها بصمت (مسلسلات +
+  // أعضاء + تقييمات)، ففُقدت أحدث البيانات. الآن: إن كانت النسخة تحتوي
+  // مسلسلات أو أعضاء أقل من الحالية، تُرفض الاستعادة إلا بتمرير
+  // force:true صراحةً، ويُعرض عدد ما سيُفقد.
+  const curS = db.series.length, curU = db.users.length;
+  const bakS = body.series.length, bakU = Array.isArray(body.users) ? body.users.length : 0;
+  if ((bakS < curS || bakU < curU) && body.force !== true) {
+    throw bad('النسخة أقدم من البيانات الحالية — ستفقد ' + (curS - bakS) + ' مسلسل و' + (curU - bakU) + ' عضو. للإصرار مرّر force:true');
+  }
+  // ── نسخة احتياطية تلقائية قبل الاستعادة ──
+  // تُحفظ الحالة الحالية كاملةً في مجموعة backups قبل أي استبدال،
+  // فتصبح أي استعادة قابلة للتراجع مهما كانت النسخة قديمة.
+  try {
+    const snap = { _id: 'backup-' + now(), at: now(), series: curS, users: curU, doc: cloneDoc(db) };
+    if (MONGO_ON) { const c = await mongoColl('backups'); if (c) await c.insertOne(snap); }
+  } catch (e) { console.error('⚠ تعذّر حفظ نسخة ما قبل الاستعادة:', String(e.message).slice(0, 200)); }
   const keep = { secret: db.secret, admin: db.admin, resets: db.resets, users: db.users };
   const next = Object.assign(emptyDb(), body, { secret: keep.secret, admin: keep.admin, resets: {} });
   next.settings = Object.assign(emptyDb().settings, body.settings || {});
@@ -4893,6 +4910,50 @@ POST('/admin/restore', 'admin', ({ body }) => {
   next.users = (Array.isArray(body.users) ? body.users : []).map((u) => ({ ...u, pass: (old.get(u.id) || {}).pass || '' }));
   db = next; ensureTeamUser(); save();
   return { ok: true, series: db.series.length };
+});
+// ───────── استعادة المحذوفات من Mongo (التومبستون) ─────────
+// الحذف في Mongo هو «تومبستون» (_deleted:true) لا حذف فعلي،
+// فتبقى بيانات المحذوفات في القاعدة. هذا المسار يزيل علامة الحذف
+// عن كل التومبستونات في المجموعات المذكورة ويعيد تحميل الذاكرة،
+// فيسترجع ما فقدته استعادة خاطئة (مسلسلات/حلقات/أعضاء/تقييمات).
+POST('/admin/undelete', 'admin', async ({ body }) => {
+  const colls = ['series', 'episodes', 'users', 'ratings', 'libraries', 'news', 'posts', 'comments', 'broadcasts', 'chats', 'groups', 'friendships', 'friend_requests', 'follows', 'community_lists', 'reports'];
+  const out = {};
+  const clock = await mongoNextClock();
+  for (const coll of colls) {
+    const c = await mongoColl(coll); if (!c) continue;
+    const r = await c.updateMany({ _deleted: true }, { $set: { _deleted: false, _sync_ver: clock || 0 } });
+    out[coll] = r.modifiedCount || 0;
+  }
+  // حفظ أي تغييرات معلّقة أولاً، ثم إعادة تحميل الذاكرة من Mongo لالتقاط المسترجَع
+  await flushAll();
+  await mongoLoadDoc();
+  return { ok: true, restored: out, series: db.series.length, users: db.users.length };
+});
+// ───────── استعادة من Neon (قاعدة النسخ الاحتياطي) ─────────
+// تقرأ وثيقة Neon الكاملة دون المساس بالذاكرة، وتقارن العددين؛
+// إن كانت Neon أغنى (مسلسلات/أعضاء أكثر)، تستبدل بها بيانات Mongo
+// الحالية وتحفظها. تُستخدم لاسترجاع البيانات بعد استعادة خاطئة.
+// ترفض إن كانت Neon أفقر من الحالية إلا بـ force:true.
+POST('/admin/restore-from-neon', 'admin', async ({ body }) => {
+  const rows = await neonLoadAll();
+  if (!rows || !rows.length) throw bad('Neon فارغة أو غير متاحة');
+  const nd = neonDocsToDoc(rows);
+  if (dualIsDocEmpty(nd)) throw bad('Neon فارغة');
+  const curS = db.series.length, curU = db.users.length;
+  const neoS = (nd.series || []).length, neoU = (nd.users || []).length;
+  if ((neoS < curS || neoU < curU) && body.force !== true) {
+    throw bad('Neon أقدم من الحالية (' + neoS + ' مسلسل / ' + neoU + ' عضو مقابل ' + curS + ' / ' + curU + ') — للإصرار مرّر force:true');
+  }
+  // نسخة احتياطية تلقائية قبل الاستبدال (قابلة للتراجع)
+  try {
+    const snap = { _id: 'backup-' + now(), at: now(), series: curS, users: curU, doc: cloneDoc(db) };
+    if (MONGO_ON) { const c = await mongoColl('backups'); if (c) await c.insertOne(snap); }
+  } catch (e) { console.error('⚠ تعذّر حفظ نسخة ما قبل الاستعادة من Neon:', String(e.message).slice(0, 200)); }
+  const keep = { secret: db.secret, admin: db.admin };
+  db = Object.assign(emptyDb(), nd, { secret: keep.secret, admin: keep.admin });
+  normalizeDb(false); ensureTeamUser(); save();
+  return { ok: true, restored_from: 'neon', series: db.series.length, users: db.users.length, neon_series: neoS, neon_users: neoU };
 });
 // ───────── بذر Mongo الأولي من وثيقة كاملة (بديل الاستيراد عبر Atlas UI) ─────────
 // يختلف عن /admin/restore في نقطة حاسمة: الاستعادة تحذف secret/admin
