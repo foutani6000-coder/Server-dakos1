@@ -658,9 +658,12 @@ function mongoDocsToDoc(all) {
 }
 
 // بذرة Mongo من وثيقة كاملة: {collection: [{_id, ...doc}]} (للبذرة الأولى والاختبار).
+// قاعدة صارمة: البذرة لا تمسّ مجموعة meta أبداً (admin/secret) — فأي وثيقة بذر جزئية
+// بلا admin كانت تكتب فوق meta فتمسح بيانات الأدمن. ترحيل meta الكامل، إن لزم يوماً،
+// يكون عملية منفصلة صريحة لا عبر البذر.
 function docToMongoSeed(doc) {
   const empty = { v: 1, secret: '', admin: {}, settings: {}, series: [], episodes: {}, news: [], posts: [], comments: [], users: [], ratings: {}, libraries: {}, broadcasts: [], chats: [], groups: [], resets: {}, friendships: [], friend_requests: [], follows: [], watch: {}, activity: { seen: {}, events: [], downloads: [] }, reports: [], community_lists: [] };
-  const ops = diffDocs(empty, doc);
+  const ops = diffDocs(empty, doc).filter((op) => op.coll !== 'meta');
   const out = {};
   for (const op of ops) { if (op.op !== 'upsert') continue; (out[op.coll] = out[op.coll] || []).push({ _id: op.id, ...op.doc }); }
   return out;
