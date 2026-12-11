@@ -57,6 +57,7 @@
   [4]  التعليقات:     GET|POST /series/:id/comments  /series/:id/episodes/:key/comments
                       POST .../comments/:cid/like
   [5]  الأخبار والإشعارات: GET /news  /news/:id  /notifications
+  [14] الفرنشايز (Hub): GET /franchises  /franchises/:id   +   GET|POST /admin/franchises  PUT|PATCH|DELETE /admin/franchises/:id
   [6]  المكتبة:       GET /library   POST /library/{sync,lists,lists/:id/items}
   [7]  المنشورات:     GET|POST /posts   POST /posts/:id/{react,vote}   GET /posts/:id/reactions   GET|POST /posts/:id/comments
   [8]  المحادثات:     GET|POST /chats   GET|POST /chats/:id/messages   POST /series/:id/share
@@ -255,7 +256,7 @@ function emptyDb() {
     series: [], episodes: {}, news: [], posts: [], comments: [], users: [], ratings: {}, libraries: {},
     broadcasts: [], chats: [], groups: [], resets: {},
     friendships: [], friend_requests: [], follows: [], watch: {}, activity: { seen: {}, events: [], downloads: [] },
-    reports: [], community_lists: [],
+    reports: [], community_lists: [], franchises: [],
   };
 }
 
@@ -294,7 +295,7 @@ async function fileNames() { return []; }
 // ───────── تحميل وحفظ البيانات ─────────
 function normalizeDb(fresh) {
   db.settings = Object.assign(emptyDb().settings, db.settings || {});
-  for (const k of ['series', 'news', 'posts', 'comments', 'users', 'broadcasts', 'chats', 'groups', 'friendships', 'friend_requests', 'follows', 'reports']) if (!Array.isArray(db[k])) db[k] = [];
+  for (const k of ['series', 'news', 'posts', 'comments', 'users', 'broadcasts', 'chats', 'groups', 'friendships', 'friend_requests', 'follows', 'reports', 'franchises']) if (!Array.isArray(db[k])) db[k] = [];
   for (const k of ['episodes', 'ratings', 'libraries', 'resets', 'watch']) if (!isObj(db[k])) db[k] = {};
   if (!isObj(db.activity)) db.activity = {};
   if (!isObj(db.activity.seen)) db.activity.seen = {};
@@ -479,7 +480,7 @@ async function mongoRemove(collName, id, syncVer) {
 // من التكرار بمفتاح تجزئة المحتوى).
 async function mongoFindChanged(sinceClock) {
   const d = await mongoDb(); if (!d) return null;
-  const names = ['meta', 'settings', 'series', 'episodes', 'users', 'libraries', 'ratings', 'watch', 'resets', 'news', 'posts', 'comments', 'broadcasts', 'chats', 'groups', 'reports', 'friendships', 'friend_requests', 'follows', 'activity_seen', 'activity_events', 'activity_downloads'];
+  const names = ['meta', 'settings', 'series', 'episodes', 'users', 'libraries', 'ratings', 'watch', 'resets', 'news', 'posts', 'comments', 'broadcasts', 'chats', 'groups', 'reports', 'friendships', 'friend_requests', 'follows', 'activity_seen', 'activity_events', 'activity_downloads', 'franchises'];
   const out = [];
   // إصلاح بطء الإقلاع البارد: قراءة المجموعات بالتوازي (Promise.all) بدل التتابع
   // (for + await) — المجموعات مستقلة؛ الترتيب محفوظ لأن Promise.all يعيد النتائج بترتيب names.
@@ -539,7 +540,7 @@ async function mongoEnsureIndexes() {
 // ثم تُرمى. استثناؤها يقلّص كل تحميل كامل إلى بيانات الوثيقة فقط (~1MB).
 async function mongoReadAll() {
   const d = await mongoDb(); if (!d) return null;
-  const names = ['meta', 'settings', 'series', 'episodes', 'users', 'libraries', 'ratings', 'watch', 'resets', 'news', 'posts', 'comments', 'broadcasts', 'chats', 'groups', 'reports', 'friendships', 'friend_requests', 'follows', 'activity_seen', 'activity_events', 'activity_downloads'];
+  const names = ['meta', 'settings', 'series', 'episodes', 'users', 'libraries', 'ratings', 'watch', 'resets', 'news', 'posts', 'comments', 'broadcasts', 'chats', 'groups', 'reports', 'friendships', 'friend_requests', 'follows', 'activity_seen', 'activity_events', 'activity_downloads', 'franchises'];
   const out = {};
   // إصلاح بطء الإقلاع البارد: قراءة الـ22 مجموعة بالتوازي في Promise.all واحد ثم توزيعها
   // على أسمائها بنفس ترتيب names؛ عند فشل أي قراءة يُسجَّل الخطأ وتُعاد null كما كان.
@@ -556,7 +557,7 @@ function stableStringify(v) {
 function contentHash(v) { return crypto.createHash('sha256').update(stableStringify(v)).digest('hex').slice(0, 16); }
 const stripSync = (d) => { const o = { ...d }; delete o._id; delete o._sync_ver; return o; };
 const cloneDoc = (d) => JSON.parse(JSON.stringify(d));
-const KNOWN_TOP_KEYS = ['v', 'secret', 'admin', 'settings', 'series', 'episodes', 'news', 'posts', 'comments', 'users', 'ratings', 'libraries', 'broadcasts', 'chats', 'groups', 'resets', 'friendships', 'friend_requests', 'follows', 'watch', 'activity', 'reports'];
+const KNOWN_TOP_KEYS = ['v', 'secret', 'admin', 'settings', 'series', 'episodes', 'news', 'posts', 'comments', 'users', 'ratings', 'libraries', 'broadcasts', 'chats', 'groups', 'resets', 'friendships', 'friend_requests', 'follows', 'watch', 'activity', 'reports', 'franchises'];
 function dualUnknownExtra(doc) {
   const extra = {};
   for (const k of Object.keys(doc || {})) if (!KNOWN_TOP_KEYS.includes(k)) extra[k] = doc[k];
@@ -600,7 +601,7 @@ function diffDocs(a, b) {
     Object.entries(a.resets || {}).map(([t, r]) => ({ _k: t, ...r })),
     Object.entries(b.resets || {}).map(([t, r]) => ({ _k: t, ...r })),
     (r) => r._k, (r) => { const o = stripSync(r); delete o._k; return o; });
-  for (const coll of ['news', 'posts', 'comments', 'broadcasts', 'chats', 'groups', 'reports', 'community_lists']) {
+  for (const coll of ['news', 'posts', 'comments', 'broadcasts', 'chats', 'groups', 'reports', 'community_lists', 'franchises']) {
     diffList(coll, a[coll], b[coll], (e) => flatId(coll, e));
   }
   diffList('friendships', a.friendships, b.friendships, (e) => e.a + ':' + e.b);
@@ -622,7 +623,7 @@ function diffDocs(a, b) {
 function mongoDocsToDoc(all) {
   for (const k of Object.keys(all)) all[k] = (all[k] || []).filter((d) => !(d && d._deleted)); // تخطَّ التومبستون
   const strip = (d) => { const o = { ...d }; delete o._id; delete o._sync_ver; return o; };
-  const doc = { v: 1, secret: '', admin: {}, settings: {}, series: [], episodes: {}, news: [], posts: [], comments: [], users: [], ratings: {}, libraries: {}, broadcasts: [], chats: [], groups: [], resets: {}, friendships: [], friend_requests: [], follows: [], watch: {}, activity: { seen: {}, events: [], downloads: [] }, reports: [], community_lists: [] };
+  const doc = { v: 1, secret: '', admin: {}, settings: {}, series: [], episodes: {}, news: [], posts: [], comments: [], users: [], ratings: {}, libraries: {}, broadcasts: [], chats: [], groups: [], resets: {}, friendships: [], friend_requests: [], follows: [], watch: {}, activity: { seen: {}, events: [], downloads: [] }, reports: [], community_lists: [], franchises: [] };
   const meta = (all.meta || [])[0];
   if (meta) {
     doc.v = meta.doc_version || 1;
@@ -649,7 +650,7 @@ function mongoDocsToDoc(all) {
     if (uid_ && k) (doc.watch[uid_] = doc.watch[uid_] || {})[k] = u;
   }
   for (const r of all.resets || []) doc.resets[r._id] = strip(r);
-  for (const name of ['news', 'posts', 'comments', 'broadcasts', 'chats', 'groups', 'reports', 'community_lists']) doc[name] = (all[name] || []).map(strip);
+  for (const name of ['news', 'posts', 'comments', 'broadcasts', 'chats', 'groups', 'reports', 'community_lists', 'franchises']) doc[name] = (all[name] || []).map(strip);
   for (const name of ['friendships', 'friend_requests', 'follows']) doc[name] = (all[name] || []).map(strip);
   for (const s of all.activity_seen || []) { const u = strip(s); const uid_ = s.user_id; delete u.user_id; if (uid_) doc.activity.seen[uid_] = u; }
   doc.activity.events = (all.activity_events || []).map(strip);
@@ -662,7 +663,7 @@ function mongoDocsToDoc(all) {
 // بلا admin كانت تكتب فوق meta فتمسح بيانات الأدمن. ترحيل meta الكامل، إن لزم يوماً،
 // يكون عملية منفصلة صريحة لا عبر البذر.
 function docToMongoSeed(doc) {
-  const empty = { v: 1, secret: '', admin: {}, settings: {}, series: [], episodes: {}, news: [], posts: [], comments: [], users: [], ratings: {}, libraries: {}, broadcasts: [], chats: [], groups: [], resets: {}, friendships: [], friend_requests: [], follows: [], watch: {}, activity: { seen: {}, events: [], downloads: [] }, reports: [], community_lists: [] };
+  const empty = { v: 1, secret: '', admin: {}, settings: {}, series: [], episodes: {}, news: [], posts: [], comments: [], users: [], ratings: {}, libraries: {}, broadcasts: [], chats: [], groups: [], resets: {}, friendships: [], friend_requests: [], follows: [], watch: {}, activity: { seen: {}, events: [], downloads: [] }, reports: [], community_lists: [], franchises: [] };
   const ops = diffDocs(empty, doc).filter((op) => op.coll !== 'meta');
   const out = {};
   for (const op of ops) { if (op.op !== 'upsert') continue; (out[op.coll] = out[op.coll] || []).push({ _id: op.id, ...op.doc }); }
@@ -692,7 +693,7 @@ function dualUpsertIntoDoc(doc, coll, id, mdoc) {
       (doc.watch[uid_] = doc.watch[uid_] || {})[k] = w; return true;
     }
     case 'resets': { doc.resets[id] = d; return true; }
-    case 'news': case 'posts': case 'comments': case 'broadcasts': case 'chats': case 'groups': case 'reports': {
+    case 'news': case 'posts': case 'comments': case 'broadcasts': case 'chats': case 'groups': case 'reports': case 'franchises': {
       const list = doc[coll];
       const i = list.findIndex((x) => (x.id ? x.id === id : coll + '_' + contentHash(x) === id));
       if (i >= 0) list[i] = d; else list.push(d); return true;
@@ -737,7 +738,7 @@ function dualRemoveFromDoc(doc, coll, id) {
     case 'ratings': { const idx = String(id).indexOf(':'); const sid = id.slice(0, idx), uid_ = id.slice(idx + 1); if (!doc.ratings[sid] || !(uid_ in doc.ratings[sid])) return false; delete doc.ratings[sid][uid_]; return true; }
     case 'watch': { const idx = String(id).indexOf(':'); const uid_ = id.slice(0, idx), k = id.slice(idx + 1); if (!doc.watch[uid_] || !(k in doc.watch[uid_])) return false; delete doc.watch[uid_][k]; return true; }
     case 'resets': { if (!(id in doc.resets)) return false; delete doc.resets[id]; return true; }
-    case 'news': case 'posts': case 'comments': case 'broadcasts': case 'chats': case 'groups': case 'reports': {
+    case 'news': case 'posts': case 'comments': case 'broadcasts': case 'chats': case 'groups': case 'reports': case 'franchises': {
       const list = doc[coll];
       const i = list.findIndex((x) => (x.id ? x.id === id : coll + '_' + contentHash(x) === id));
       if (i < 0) return false; list.splice(i, 1); return true;
@@ -1227,14 +1228,18 @@ function effectiveRating(s) {
   const w = base > 0 ? 10 : 0;
   return Math.round(((base * w + sum) / (w + vals.length)) * 100) / 100;
 }
+/** الفرنشايز (غير المحذوف) بمعرّفه؛ المحذوف تومبستون فيُعامل كغير موجود */
+const franchiseById = (id) => (id ? (db.franchises || []).find((f) => f.id === id) : undefined);
 function seriesPublic(s) {
   const eps = db.episodes[s.id];
+  const fr = franchiseById(s.franchise_id);
   return {
     id: s.id, title: s.title, cover: absUrl(s.cover) || null, type: s.type, status: s.status,
     episodes: eps && eps.length ? eps.length : s.episodes || 0, rating: effectiveRating(s),
     rating_count: db.ratings[s.id] ? Object.keys(db.ratings[s.id]).length : 0, views: s.views || 0,
     genres: s.genres || [], synopsis: s.synopsis || '', is_new: !!s.is_new, notify: s.notify !== false, year: s.year, seasons: s.seasons || 1,
     country: s.country || '', qualities: s.qualities || [], cast: s.cast || [],
+    franchise_id: fr ? fr.id : null, franchise_title: fr ? fr.title : null, season_names: s.season_names || {},
   };
 }
 function episodePublic(e) {
@@ -1288,9 +1293,9 @@ function normSubtitles(raw) {
   }
   return out;
 }
-/** معرّفات المشغلات الـ27 المسموحة في player_urls (مطابقة لـ PlayerRegistry في التطبيق) */
-const PLAYER_IDS = ['mp4plus', 'anafast', 'streamzo', 'anaplayer', 'vidmoly', 'arabhd', 'estream', 'okhd', 'film77', 'cimanow', 'vdesk', 'vidspeed', 'vidoba', 'cdnplus', 'ok.ru', 'youdbox', 'filemoon', 'mixdrop', 'fembed', 'voe', 'streamwish', 'vidshare', 'vidbm', 'extreamnow', 'ryderjet', 'hgcloud', 'ghbrisk'];
-const PLAYER_LABELS = { mp4plus: 'MP4Plus', anafast: 'AnaFast', streamzo: 'Streamzo', anaplayer: 'AnaPlayer', vidmoly: 'VidMoly', arabhd: 'Arab HD', estream: 'estream', okhd: 'OKHD', film77: 'Film77', cimanow: 'Cima Now', vdesk: 'VDesk', vidspeed: 'VidSpeed', vidoba: 'Vidoba', cdnplus: 'CDNPlus', 'ok.ru': 'OK.ru', youdbox: 'Youdbox', filemoon: 'FileMoon', mixdrop: 'MixDrop', fembed: 'Fembed', voe: 'VOE', streamwish: 'StreamWish', vidshare: 'VidShare', vidbm: 'VidBM', extreamnow: 'ExtreamNow', ryderjet: 'Ryderjet', hgcloud: 'HGCloud', ghbrisk: 'Ghbrisk' };
+/** معرّفات المشغلات الـ29 المسموحة في player_urls (مطابقة لـ PlayerRegistry في التطبيق) */
+const PLAYER_IDS = ['mp4plus', 'anafast', 'streamzo', 'anaplayer', 'vidmoly', 'arabhd', 'estream', 'okhd', 'film77', 'cimanow', 'vidtube', 'updown', 'vdesk', 'vidspeed', 'vidoba', 'cdnplus', 'ok.ru', 'youdbox', 'filemoon', 'mixdrop', 'fembed', 'voe', 'streamwish', 'vidshare', 'vidbm', 'extreamnow', 'ryderjet', 'hgcloud', 'ghbrisk'];
+const PLAYER_LABELS = { mp4plus: 'MP4Plus', anafast: 'AnaFast', streamzo: 'Streamzo', anaplayer: 'AnaPlayer', vidmoly: 'VidMoly', arabhd: 'Arab HD', estream: 'estream', okhd: 'OKHD', film77: 'Film77', cimanow: 'Cima Now', vidtube: 'VidTube', updown: 'UpDown', vdesk: 'VDesk', vidspeed: 'VidSpeed', vidoba: 'Vidoba', cdnplus: 'CDNPlus', 'ok.ru': 'OK.ru', youdbox: 'Youdbox', filemoon: 'FileMoon', mixdrop: 'MixDrop', fembed: 'Fembed', voe: 'VOE', streamwish: 'StreamWish', vidshare: 'VidShare', vidbm: 'VidBM', extreamnow: 'ExtreamNow', ryderjet: 'Ryderjet', hgcloud: 'HGCloud', ghbrisk: 'Ghbrisk' };
 /** يطبّع خريطة player_urls: مفاتيح من القائمة المسموحة فقط وقيم http(s) صالحة (safeUrl).
     غياب الحقل في التحديث الجزئي يُبقي القيمة السابقة (مثل doodstream_url). */
 function normPlayerUrls(raw, prev) {
@@ -1370,6 +1375,16 @@ function syncSeriesFromEpisodes(id) {
   if (qs.size) s.qualities = [...qs].sort((a, b) => qHeight(a) - qHeight(b));
 }
 
+/** خريطة أسماء المواسم {"2": "الاسم"}: مفاتيح أرقام مواسم صالحة وأسماء غير فارغة فقط */
+function normSeasonNames(raw) {
+  const out = {};
+  if (!isObj(raw)) return out;
+  for (const k of Object.keys(raw)) {
+    const n = toInt(k, 0); const name = str(raw[k], 60);
+    if (n >= 1 && n <= 999 && name) out[String(n)] = name;
+  }
+  return out;
+}
 function normSeries(b, prev) {
   const title = str(b.title ?? (prev && prev.title), 200);
   if (!title) throw bad('أدخل عنوان العمل');
@@ -1377,6 +1392,8 @@ function normSeries(b, prev) {
   const pick = (k, d) => (b[k] !== undefined ? b[k] : p[k] !== undefined ? p[k] : d);
   const cover = b.cover !== undefined ? safeUrl(b.cover) : (p.cover || '');
   const q = strList(pick('qualities', [])).sort((a, c) => qHeight(a) - qHeight(c));
+  const fidIn = b.franchise_id !== undefined ? b.franchise_id : b.franchiseId; // null/'' = فكّ الارتباط
+  const snIn = b.season_names !== undefined ? b.season_names : b.seasonNames;
   return {
     id: p.id || str(b.id, 60) || uid('s'),
     title, cover, type: str(pick('type', db.settings.types[0] || 'مسلسل عربي'), 60), status: str(pick('status', 'مستمر'), 30),
@@ -1385,6 +1402,8 @@ function normSeries(b, prev) {
     genres: strList(pick('genres', [])), synopsis: str(pick('synopsis', ''), 5000), is_new: bool(pick('is_new', false)), notify: bool(pick('notify', true)),
     year: toInt(pick('year', new Date().getFullYear()), new Date().getFullYear()), country: str(pick('country', ''), 60),
     qualities: q, cast: strList(pick('cast', [])), created_at: p.created_at || now(),
+    franchise_id: (fidIn !== undefined ? str(fidIn, 60) : str(p.franchise_id, 60)) || null,
+    season_names: snIn !== undefined ? normSeasonNames(snIn) : normSeasonNames(p.season_names),
   };
 }
 
@@ -3659,14 +3678,17 @@ POST('/admin/series', 'admin', ({ body }) => {
   const s = normSeries(body, null);
   if (seriesById(s.id)) throw conflict('المعرّف مستخدم');
   db.series.unshift(s); db.episodes[s.id] = [];
+  if (s.franchise_id) reconcileMembership(s.id, s.franchise_id);
   applySeriesFlags(s, body); save();
   return adminSeries(s);
 });
 function updateSeries({ params, body }) {
   const s = seriesById(params.id); if (!s) throw notFound('العمل غير موجود');
   const n = normSeries(body, s);
+  const prevFid = s.franchise_id || null;
   Object.assign(s, n, { episodes: s.episodes, seasons: s.seasons }); // العدّاد والمواسم تأتي من الحلقات
   if ((db.episodes[s.id] || []).length === 0) { s.episodes = n.episodes; s.seasons = n.seasons; }
+  if ((s.franchise_id || null) !== prevFid) reconcileMembership(s.id, s.franchise_id);
   applySeriesFlags(s, body); save();
   return adminSeries(s);
 }
@@ -3701,6 +3723,110 @@ POST('/admin/series/:id/feature', 'admin', ({ params, body }) => {
   const s = seriesById(params.id); if (!s) throw notFound('العمل غير موجود');
   applySeriesFlags(s, { featured: body.featured === undefined ? true : body.featured }); save();
   return adminSeries(s);
+});
+
+// ───────── الفرنشايز (Hub): مجموعة مسلسلات مترابطة تحت مدخل واحد — عام لأي مسلسلات ─────────
+// العقد: {id, title, cover, synopsis, members:[{seriesId, order}], order, created_at}. الحذف = تومبستون في Mongo (قابل للاسترجاع عبر /admin/undelete).
+/** يطبّع الفرنشايز بحقول صريحة (غير المدرج يُحذف صامتاً كبقية دوال التطبيع): العنوان إلزامي، والأعضاء معرّفات مسلسلات موجودة فعلاً.
+    عضو محفوظ سابقاً حُذف مسلسله (مفقود) يبقى مقبولاً كي يستطيع الأدمن تعديل بقية الحقول؛ أما المعرّف الجديد غير الموجود فيُرفض بخطأ واضح. */
+function normFranchise(b, prev) {
+  const p = prev || {};
+  const title = str(b.title ?? p.title, 200);
+  if (!title) throw bad('أدخل عنوان الفرنشايز');
+  let id = p.id;
+  if (!id) {
+    id = str(b.id, 60);
+    if (id && !/^[\w.\-:]+$/.test(id)) throw bad('معرّف الفرنشايز غير صالح');
+    id = id || uid('f');
+  }
+  const raw = b.members !== undefined ? b.members : p.members;
+  if (raw !== undefined && raw !== null && !Array.isArray(raw)) throw bad('الأعضاء يجب أن تكون قائمة');
+  const had = new Set((p.members || []).map((m) => m.seriesId));
+  const seen = new Set(); const rows = [];
+  (raw || []).forEach((m, i) => {
+    const o = isObj(m) ? m : { seriesId: m };
+    const sid = str(o.seriesId ?? o.series_id, 60);
+    if (!sid) throw bad('عضو بلا معرّف مسلسل');
+    if (seen.has(sid)) return;
+    if (!had.has(sid) && !seriesById(sid)) throw bad('المسلسل غير موجود: ' + sid);
+    seen.add(sid);
+    rows.push({ seriesId: sid, order: toInt(o.order, i + 1), i });
+  });
+  rows.sort((x, y) => (x.order - y.order) || (x.i - y.i)); // ترتيب ثابت: المتساوي يحافظ على ترتيب الربط
+  return {
+    id, title,
+    cover: b.cover !== undefined ? safeUrl(b.cover) : (p.cover || ''),
+    synopsis: str(b.synopsis ?? p.synopsis, 5000),
+    members: rows.map((x) => ({ seriesId: x.seriesId, order: x.order })),
+    order: toInt(b.order ?? p.order, 0),
+    created_at: p.created_at || now(),
+  };
+}
+const byFranchiseOrder = (a, b) => (a.order - b.order) || ((a.created_at || 0) - (b.created_at || 0));
+/** المسلسلات الأعضاء بترتيب الأدمن حرفياً؛ المحذوف (غير موجود) والمخفي يُتخطّيان في العرض العام */
+function franchiseSeries(f) { return (f.members || []).map((m) => seriesById(m.seriesId)).filter((s) => s && !isHidden(s.id)); }
+function franchisePublic(f) {
+  const vis = new Set(franchiseSeries(f).map((s) => s.id));
+  return { id: f.id, title: f.title, cover: absUrl(f.cover) || null, synopsis: f.synopsis || '', members: (f.members || []).filter((m) => vis.has(m.seriesId)).map((m) => ({ seriesId: m.seriesId, order: m.order })), order: f.order || 0 };
+}
+/** نسخة الأدمن: كل الأعضاء كما حُفظوا، ومن حُذف مسلسله موسوم missing */
+function adminFranchise(f) {
+  return { id: f.id, title: f.title, cover: absUrl(f.cover) || null, synopsis: f.synopsis || '', order: f.order || 0,
+    members: (f.members || []).map((m) => { const s = seriesById(m.seriesId); return { seriesId: m.seriesId, order: m.order, title: s ? s.title : '', missing: !s }; }) };
+}
+/** المسلسل ينتمي لفرنشايز واحد: يوافق قوائم الأعضاء مع franchise_id (يزيله من أي فرنشايز آخر، ويضيفه للهدف إن غاب) */
+function reconcileMembership(seriesId, franchiseId) {
+  for (const f of db.franchises) {
+    const has = f.members.some((m) => m.seriesId === seriesId);
+    if (f.id === franchiseId) {
+      if (!has) f.members = [...f.members, { seriesId, order: f.members.reduce((mx, m) => Math.max(mx, m.order), 0) + 1 }];
+    } else if (has) f.members = f.members.filter((m) => m.seriesId !== seriesId);
+  }
+}
+/** بعد حفظ فرنشايز: أعضاؤه يأخذون franchise_id، والمُزالون يُفكّ ارتباطهم إن كانوا مرتبطين به */
+function linkFranchiseMembers(f, beforeIds) {
+  const now_ = new Set(f.members.map((m) => m.seriesId));
+  for (const sid of now_) {
+    const s = seriesById(sid); if (!s) continue;
+    if (s.franchise_id !== f.id) s.franchise_id = f.id;
+    reconcileMembership(sid, f.id);
+  }
+  for (const sid of beforeIds) {
+    if (now_.has(sid)) continue;
+    const s = seriesById(sid);
+    if (s && s.franchise_id === f.id) s.franchise_id = null;
+  }
+}
+GET('/franchises', 'none', () => db.franchises.slice().sort(byFranchiseOrder).map(franchisePublic).filter((f) => f.members.length));
+GET('/franchises/:id', 'none', ({ params }) => {
+  const f = db.franchises.find((x) => x.id === params.id); if (!f) throw notFound('الفرنشايز غير موجود');
+  return { ...franchisePublic(f), series: franchiseSeries(f).map(seriesPublic) };
+});
+GET('/admin/franchises', 'admin', () => db.franchises.slice().sort(byFranchiseOrder).map(adminFranchise));
+GET('/admin/franchises/:id', 'admin', ({ params }) => {
+  const f = db.franchises.find((x) => x.id === params.id); if (!f) throw notFound('الفرنشايز غير موجود');
+  return adminFranchise(f);
+});
+POST('/admin/franchises', 'admin', ({ body }) => {
+  const f = normFranchise(body, null);
+  if (db.franchises.some((x) => x.id === f.id)) throw conflict('المعرّف مستخدم');
+  db.franchises.push(f); linkFranchiseMembers(f, []); save();
+  return adminFranchise(f);
+});
+function updateFranchise({ params, body }) {
+  const i = db.franchises.findIndex((x) => x.id === params.id); if (i < 0) throw notFound('الفرنشايز غير موجود');
+  const before = db.franchises[i].members.map((m) => m.seriesId);
+  const f = normFranchise(body, db.franchises[i]);
+  db.franchises[i] = f; linkFranchiseMembers(f, before); save();
+  return adminFranchise(f);
+}
+PUT('/admin/franchises/:id', 'admin', updateFranchise);
+PATCH('/admin/franchises/:id', 'admin', updateFranchise);
+// حذف = تومبستون قابل للاسترجاع (diffDocs → mongoRemove)؛ المسلسلات الأعضاء وغلاف الفرنشايز لا يُمسّان
+DEL('/admin/franchises/:id', 'admin', ({ params }) => {
+  const f = db.franchises.find((x) => x.id === params.id); if (!f) throw notFound('الفرنشايز غير موجود');
+  db.franchises = db.franchises.filter((x) => x !== f); save();
+  return { ok: true };
 });
 
 // ───────── الحلقات ─────────
@@ -4280,7 +4406,7 @@ let lastAutoBackup = 0;
 async function backupCollectionNames(d) {
   let names = [];
   try { names = (await d.listCollections({}, { nameOnly: true }).toArray()).map((c) => c.name); } catch { names = []; }
-  if (!names.length) names = ['meta', 'settings', 'series', 'episodes', 'users', 'libraries', 'ratings', 'watch', 'resets', 'news', 'posts', 'comments', 'broadcasts', 'chats', 'groups', 'reports', 'friendships', 'friend_requests', 'follows', 'activity_seen', 'activity_events', 'activity_downloads', 'community_lists'];
+  if (!names.length) names = ['meta', 'settings', 'series', 'episodes', 'users', 'libraries', 'ratings', 'watch', 'resets', 'news', 'posts', 'comments', 'broadcasts', 'chats', 'groups', 'reports', 'friendships', 'friend_requests', 'follows', 'activity_seen', 'activity_events', 'activity_downloads', 'community_lists', 'franchises'];
   return names.filter((n) => n !== BACKUP_COLL && n !== 'files' && !n.startsWith('system.')).sort();
 }
 /** يحذف ما زاد على آخر BACKUP_KEEP لقطات (الأقدم أولاً) ويعيد عدد المحذوف */
@@ -4344,7 +4470,7 @@ GET('/admin/backups', 'admin', async () => {
 // عن كل التومبستونات في المجموعات المذكورة ويعيد تحميل الذاكرة،
 // فيسترجع ما فقدته استعادة خاطئة (مسلسلات/حلقات/أعضاء/تقييمات).
 POST('/admin/undelete', 'admin', async ({ body }) => {
-  const colls = ['series', 'episodes', 'users', 'ratings', 'libraries', 'news', 'posts', 'comments', 'broadcasts', 'chats', 'groups', 'friendships', 'friend_requests', 'follows', 'community_lists', 'reports'];
+  const colls = ['series', 'episodes', 'users', 'ratings', 'libraries', 'news', 'posts', 'comments', 'broadcasts', 'chats', 'groups', 'friendships', 'friend_requests', 'follows', 'community_lists', 'reports', 'franchises'];
   const out = {};
   const clock = await mongoNextClock();
   for (const coll of colls) {
@@ -4415,7 +4541,7 @@ POST('/admin/seed-mongo', 'admin', async ({ body }) => seedMongoFromDoc(body, bo
 POST('/admin/cleanup-uploads', 'admin', async () => {
   const used = new Set();
   const add = (u) => { const m = /^\/uploads\/([\w.\-]+)$/.exec(u || ''); if (m) used.add(m[1]); };
-  db.series.forEach((s) => add(s.cover)); db.news.forEach((n) => add(n.image)); db.users.forEach((u) => add(u.avatar_url));
+  db.series.forEach((s) => add(s.cover)); (db.franchises || []).forEach((f) => add(f.cover)); db.news.forEach((n) => add(n.image)); db.users.forEach((u) => add(u.avatar_url));
   db.users.forEach((u) => { const e = u.extras || {}; add(e.cover_url); add(e.story_image); });
   db.posts.forEach((p) => (p.images || []).forEach(add)); db.groups.forEach((g) => add(g.photo));
   Object.values(db.episodes).flat().forEach((e) => add(e.thumb));
@@ -4755,7 +4881,7 @@ function loadSettings(){return api('GET','/admin/settings').then(function(s){S.s
 function lines(t){return String(t||'').split(/\n|,|،/).map(function(x){return x.trim()}).filter(Boolean)}
 
 /* ───────── الدخول والإطار ───────── */
-var TABS=[['dash','لوحة التحكم'],['series','الأعمال'],['home','الرئيسية'],['news','الأخبار'],['posts','المنشورات'],['comments','التعليقات'],['reports','البلاغات'],['users','الأعضاء'],['notif','الإشعارات'],['groups','المجموعات'],['settings','الإعدادات']];
+var TABS=[['dash','لوحة التحكم'],['series','الأعمال'],['franchises','الفرنشايز'],['home','الرئيسية'],['news','الأخبار'],['posts','المنشورات'],['comments','التعليقات'],['reports','البلاغات'],['users','الأعضاء'],['notif','الإشعارات'],['groups','المجموعات'],['settings','الإعدادات']];
 function render(){
   app.textContent='';
   if(!TOKEN){
@@ -4810,16 +4936,27 @@ series:function(m,q){
 };
 
 function seriesForm(s){
-  var st=S.settings;s=s||{};
+  s=s||{};
+  api('GET','/admin/franchises').catch(function(){return []}).then(function(frs){openSeriesForm(s,frs||[])});
+}
+function openSeriesForm(s,frs){
+  var st=S.settings;
   var fields=[{k:'cover',label:'غلاف العمل',type:'image'},{k:'title',label:'عنوان العمل'},
     {k:'type',label:'النوع',type:'select',opts:st.types},{k:'status',label:'الحالة',type:'select',opts:st.statuses},
     {k:'country',label:'البلد'},{k:'year',label:'سنة العرض',type:'number'},{k:'rating',label:'التقييم (0-10)',type:'number'},{k:'views',label:'عدد المشاهدات',type:'number'},
     {k:'synopsis',label:'القصة',type:'textarea'},{k:'cast',label:'طاقم التمثيل (افصل بفاصلة)',type:'textarea'},
     {k:'genres',label:'التصنيفات',type:'multi',opts:st.genres},{k:'qualities',label:'الجودات المتاحة',type:'multi',opts:st.qualities},
-    {k:'is_new',label:'عمل جديد',type:'check'},{k:'notify',label:'إرسال إشعارات عن هذا المسلسل',type:'check'},{k:'featured',label:'مميّز في الهيرو',type:'check'},{k:'hidden',label:'مخفي عن المستخدمين',type:'check'}];
+    {k:'franchise_id',label:'الفرنشايز (Hub)',type:'select',opts:[['','بلا']].concat(frs.map(function(f){return [f.id,f.title]}))}];
   var vals=Object.assign({status:'مستمر',type:st.types[0],year:new Date().getFullYear(),is_new:false,notify:true},s);
+  vals.franchise_id=s.franchise_id||'';
+  var names=s.season_names||{};var maxS=s.seasons||1;
+  Object.keys(names).forEach(function(k){if(Number(k)>maxS)maxS=Number(k)});
+  var showNames=maxS>1;
+  if(showNames){for(var n=1;n<=maxS;n++){fields.push({k:'sname_'+n,label:'اسم الموسم '+n+' (الافتراضي: الموسم '+n+')'});vals['sname_'+n]=names[n]||''}}
+  fields.push({k:'is_new',label:'عمل جديد',type:'check'},{k:'notify',label:'إرسال إشعارات عن هذا المسلسل',type:'check'},{k:'featured',label:'مميّز في الهيرو',type:'check'},{k:'hidden',label:'مخفي عن المستخدمين',type:'check'});
   var mm=modal(s.id?'تعديل العمل':'إضافة عمل',form(fields,vals,'حفظ',function(v){
     v.cast=lines(v.cast);
+    if(showNames){var sn={};for(var n=1;n<=maxS;n++){var t=String(v['sname_'+n]||'').trim();if(t)sn[n]=t;delete v['sname_'+n]}v.season_names=sn}
     return guard(api(s.id?'PUT':'POST',s.id?'/admin/series/'+s.id:'/admin/series',v),'تم الحفظ').then(function(r){mm.close();if(!s.id)episodesView(r);else S.reloadSeries&&S.reloadSeries()});
   }));
 }
@@ -4843,8 +4980,8 @@ function episodesView(s){
   }
   load();
 }
-var PLAYER_IDS=['mp4plus','anafast','streamzo','anaplayer','vidmoly','arabhd','estream','okhd','film77','cimanow','vdesk','vidspeed','vidoba','cdnplus','ok.ru','youdbox','filemoon','mixdrop','fembed','voe','streamwish','vidshare','vidbm','extreamnow','ryderjet','hgcloud','ghbrisk'];
-var PLAYER_LABELS={mp4plus:'MP4Plus',anafast:'AnaFast',streamzo:'Streamzo',anaplayer:'AnaPlayer',vidmoly:'VidMoly',arabhd:'Arab HD',estream:'estream',okhd:'OKHD',film77:'Film77',cimanow:'Cima Now',vdesk:'VDesk',vidspeed:'VidSpeed',vidoba:'Vidoba',cdnplus:'CDNPlus','ok.ru':'OK.ru',youdbox:'Youdbox',filemoon:'FileMoon',mixdrop:'MixDrop',fembed:'Fembed',voe:'VOE',streamwish:'StreamWish',vidshare:'VidShare',vidbm:'VidBM',extreamnow:'ExtreamNow',ryderjet:'Ryderjet',hgcloud:'HGCloud',ghbrisk:'Ghbrisk'};
+var PLAYER_IDS=['mp4plus','anafast','streamzo','anaplayer','vidmoly','arabhd','estream','okhd','film77','cimanow','vidtube','updown','vdesk','vidspeed','vidoba','cdnplus','ok.ru','youdbox','filemoon','mixdrop','fembed','voe','streamwish','vidshare','vidbm','extreamnow','ryderjet','hgcloud','ghbrisk'];
+var PLAYER_LABELS={mp4plus:'MP4Plus',anafast:'AnaFast',streamzo:'Streamzo',anaplayer:'AnaPlayer',vidmoly:'VidMoly',arabhd:'Arab HD',estream:'estream',okhd:'OKHD',film77:'Film77',cimanow:'Cima Now',vidtube:'VidTube',updown:'UpDown',vdesk:'VDesk',vidspeed:'VidSpeed',vidoba:'Vidoba',cdnplus:'CDNPlus','ok.ru':'OK.ru',youdbox:'Youdbox',filemoon:'FileMoon',mixdrop:'MixDrop',fembed:'Fembed',voe:'VOE',streamwish:'StreamWish',vidshare:'VidShare',vidbm:'VidBM',extreamnow:'ExtreamNow',ryderjet:'Ryderjet',hgcloud:'HGCloud',ghbrisk:'Ghbrisk'};
 function epForm(s,e,done){
   var QS=['144p','320p','720p','1080p'];
   var fields=[{k:'thumb',label:'صورة الحلقة (اختياري)',type:'image'},{k:'season',label:'الموسم',type:'number'},{k:'number',label:'رقم الحلقة',type:'number'},
@@ -4903,6 +5040,62 @@ VIEWS.home=function(m){
     m.appendChild(h('div',{cls:'card'},h('h2',{},'أعمال الهيرو'),fl,h('div',{cls:'row',style:'margin-top:10px'},sel,h('button',{cls:'btn pri',on:{click:function(){if(sel.value)guard(api('POST','/admin/home/featured/'+sel.value,{})).then(function(r){drawF(r.featured)})}}},'+ إضافة'))));
   });
 };
+VIEWS.franchises=function(m){
+  var list=h('div');
+  m.appendChild(h('div',{cls:'card'},h('div',{cls:'row'},h('h2',{cls:'sp'},'الفرنشايز (Hub)'),h('button',{cls:'btn pri',on:{click:function(){franchiseForm(null,load)}}},'+ فرنشايز جديد'))));
+  m.appendChild(list);
+  function load(){
+    api('GET','/admin/franchises').then(function(rows){
+      list.textContent='';
+      list.appendChild(h('div',{cls:'card'},table(['','الترتيب','العنوان','الأعضاء',''],rows.map(function(f){
+        var miss=f.members.filter(function(x){return x.missing}).length;
+        return [h('img',{cls:'th',src:f.cover||'data:,'}),String(f.order),h('b',{},f.title),
+          [String(f.members.length)+' مسلسل ',miss?h('span',{cls:'tag er'},miss+' مفقود'):null],
+          h('div',{cls:'row'},act('تعديل',function(){franchiseForm(f,load)}),
+            act('حذف',function(){confirmAct('حذف الفرنشايز «'+f.title+'»؟ (مسلسلاته لا تُحذف)',function(){guard(api('DELETE','/admin/franchises/'+f.id),'تم الحذف').then(load)})},'danger'))];
+      }))));
+      if(!rows.length)list.appendChild(h('div',{cls:'card dim'},'لا توجد فرنشايزات.'));
+    });
+  }
+  load();
+};
+function franchiseForm(f,done){
+  f=f||{};
+  var members=(f.members||[]).map(function(x){return {seriesId:x.seriesId,order:x.order,title:x.title||x.seriesId,missing:!!x.missing}});
+  var all=[];var box=h('div');var sel=h('select',{});
+  function drawMembers(){
+    members.sort(function(a,b){return a.order-b.order});
+    box.textContent='';
+    box.appendChild(table(['#','المسلسل','الترتيب',''],members.map(function(x,i){
+      var inp=h('input',{type:'number',value:x.order,style:'width:80px'});
+      inp.addEventListener('change',function(){x.order=Number(inp.value)||0;drawMembers()});
+      return [String(i+1),[x.title,x.missing?h('span',{cls:'tag er'},'مفقود'):null],inp,
+        act('إزالة',function(){members=members.filter(function(y){return y!==x});drawMembers()},'danger')];
+    })));
+    if(!members.length)box.appendChild(h('p',{cls:'dim'},'لا مسلسلات في هذا الفرنشايز بعد.'));
+    var used={};members.forEach(function(x){used[x.seriesId]=1});
+    sel.textContent='';
+    all.forEach(function(s){if(!used[s.id])sel.appendChild(h('option',{value:s.id},s.title))});
+  }
+  api('GET','/admin/series').then(function(rows){all=rows;drawMembers()});
+  drawMembers();
+  var addBtn=h('button',{type:'button',cls:'btn pri',on:{click:function(){
+    if(!sel.value)return;
+    var s=all.filter(function(x){return x.id===sel.value})[0];if(!s)return;
+    var next=members.reduce(function(mx,x){return Math.max(mx,x.order)},0)+1;
+    members.push({seriesId:s.id,order:next,title:s.title,missing:false});drawMembers();
+  }}},'+ ربط مسلسل');
+  var fields=[{k:'cover',label:'غلاف الفرنشايز (اختياري)',type:'image'},{k:'title',label:'عنوان الفرنشايز'},
+    {k:'synopsis',label:'الوصف (اختياري)',type:'textarea'},{k:'order',label:'ترتيب الفرنشايز بين الفرنشايزات',type:'number'}];
+  var vals=Object.assign({order:0},f);
+  var mm=modal(f.id?'تعديل الفرنشايز':'فرنشايز جديد',h('div',{},
+    h('h3',{},'المسلسلات الأعضاء (بحسب حقل الترتيب)'),box,h('div',{cls:'row',style:'margin:10px 0'},sel,addBtn),
+    form(fields,vals,'حفظ',function(v){
+      var o={title:v.title,cover:v.cover,synopsis:v.synopsis,order:v.order===''?0:v.order,
+        members:members.map(function(x){return {seriesId:x.seriesId,order:x.order}})};
+      return guard(api(f.id?'PUT':'POST',f.id?'/admin/franchises/'+f.id:'/admin/franchises',o),'تم الحفظ').then(function(){mm.close();done()});
+    })));
+}
 VIEWS.news=function(m){
   var list=h('div');m.appendChild(h('div',{cls:'card'},h('div',{cls:'row'},h('h2',{cls:'sp'},'الأخبار'),h('button',{cls:'btn pri',on:{click:function(){newsForm(null,load)}}},'+ خبر جديد'))));m.appendChild(list);
   function load(){api('GET','/admin/news').then(function(rows){list.textContent='';list.appendChild(h('div',{cls:'card'},table(['العنوان','التصنيف','التاريخ',''],rows.map(function(n){return [n.title,n.category,n.created_at,h('div',{cls:'row'},act('تعديل',function(){newsForm(n,load)}),act('حذف',function(){confirmAct('حذف الخبر؟',function(){guard(api('DELETE','/admin/news/'+n.id),'تم الحذف').then(load)})},'danger'))]}))))})}
