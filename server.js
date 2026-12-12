@@ -1230,10 +1230,22 @@ function effectiveRating(s) {
 }
 /** الفرنشايز (غير المحذوف) بمعرّفه؛ المحذوف تومبستون فيُعامل كغير موجود */
 const franchiseById = (id) => (id ? (db.franchises || []).find((f) => f.id === id) : undefined);
+/** أحدث حلقة مضافة في المسلسل: { at: وقت الإضافة بالمللي ثانية, number } أو null */
+function latestEpisodeOf(seriesId) {
+  let best = null;
+  for (const e of db.episodes[seriesId] || []) {
+    if (!e.added_at) continue;
+    if (!best || e.added_at > best.added_at || (e.added_at === best.added_at && (e.season * 10000 + e.number) > (best.season * 10000 + best.number))) best = e;
+  }
+  return best ? { at: best.added_at, number: best.number } : null;
+}
 function seriesPublic(s) {
   const eps = db.episodes[s.id];
   const fr = franchiseById(s.franchise_id);
+  const le = latestEpisodeOf(s.id);
   return {
+    // وقت ورقم آخر حلقة: يرتّب بهما التطبيق «أحدث الحلقات» ويعرض رقم الحلقة على البطاقة
+    latest_episode: le ? le.number : 0, latest_episode_at: le ? le.at : null,
     id: s.id, title: s.title, cover: absUrl(s.cover) || null, type: s.type, status: s.status,
     episodes: eps && eps.length ? eps.length : s.episodes || 0, rating: effectiveRating(s),
     rating_count: db.ratings[s.id] ? Object.keys(db.ratings[s.id]).length : 0, views: s.views || 0,
@@ -1955,7 +1967,10 @@ GET('/users/:id', 'optional', ({ params, user }) => {
 function sections() {
   const vis = visibleSeries();
   const byViews = vis.slice().sort((a, b) => (b.views || 0) - (a.views || 0));
-  const fresh = [...vis.filter((s) => s.is_new), ...vis.filter((s) => !s.is_new)];
+  // «أحدث الحلقات»: كل الأعمال مرتّبة بوقت آخر حلقة أُضيفت (الأحدث أولاً) — أي حلقة تنزل في أي مسلسل
+  // يتقدّم عمله إلى أول القائمة. من لا حلقات مؤرَّخة له يأتي بعدهم (الجديد منهم أولاً).
+  const lastAt = new Map(vis.map((s) => { const le = latestEpisodeOf(s.id); return [s.id, le ? le.at : 0]; }));
+  const fresh = vis.slice().sort((a, b) => (lastAt.get(b.id) - lastAt.get(a.id)) || ((b.is_new ? 1 : 0) - (a.is_new ? 1 : 0)));
   const feat = db.settings.featured;
   const featured = feat.length ? feat.map((id) => vis.find((s) => s.id === id)).filter(Boolean) : vis.slice(0, 5);
   return { featured, suggestions: vis.slice().reverse(), latest: fresh, popular: byViews };
@@ -2096,13 +2111,78 @@ GET('/episodes/latest', 'none', ({ q }) => {
   all.sort((a, b) => b.added_at - a.added_at);
   return pageList(all, q, 20);
 });
+// ── «أعمال مشابهة»: تشابه حقيقي متعدد الإشارات (كما تفعل المنصات الكبرى) بدل التصنيف وحده ──
+//   • التصنيفات بوزن IDF (التصنيف النادر كـ«جريمة» أهم من «دراما» الشائع) — حتى 38
+//   • القصة/العنوان: تشابه TF-IDF (cosine) بين الملخّصات بعد تطبيع العربية وحذف الكلمات الشائعة — حتى 30
+//   • نفس السلسلة (franchise) +24، الممثلون المشتركون حتى +12، نفس النوع +8، نفس البلد +6
+//   • قرب سنة الإنتاج حتى +4، وجودة العمل (التقييم) والمشاهدات كمرجّح بسيط حتى +5
+const SIM_STOP = new Set(('من في على الى إلى عن مع هذا هذه ذلك تلك التي الذي الذين هو هي هم هن كان كانت يكون تكون ان أن إن لا ما لم لن قد كل بعد قبل بين حتى ثم او أو و ف ب ل ك عند عندما حين اذا إذا لكن غير بدون ايضا أيضا فقط جدا جداً كما حيث وهو وهي ولكن بعض أحد احد اخر آخر يتم يمكن قصه مسلسل حلقه موسم عمل حياة حياته حياتها فيها فيه عليها عليه منها منه عنها اليها اليه خلال اجل أجل نفسه نفسها اصبح أصبح يجد تجد جديد جديدة يحاول تحاول').split(/\s+/));
+function simTokens(text) {
+  const t = String(text || '').toLowerCase()
+    .replace(/[ً-ٰٟـ]/g, '')          // تشكيل وتطويل
+    .replace(/[أإآٱ]/g, 'ا').replace(/ى/g, 'ي').replace(/ة/g, 'ه').replace(/ؤ/g, 'و').replace(/ئ/g, 'ي')
+    .replace(/[^a-z0-9ء-ي\s]/g, ' ');
+  const out = [];
+  for (let w of t.split(/\s+/)) {
+    if (!w) continue;
+    if (SIM_STOP.has(w)) continue;
+    if (/^[ء-ي]+$/.test(w)) {                    // جذر تقريبي: إزالة «ال» والواو/الباء الملاصقة وبعض اللواحق
+      w = w.replace(/^(وال|بال|كال|فال|لل|ال)/, '').replace(/(ات|ان|ون|ين|ها|هم|ه|ي)$/, '');
+    }
+    if (w.length >= 2 && !SIM_STOP.has(w)) out.push(w);
+  }
+  return out;
+}
+function relatedRank(base, pool) {
+  const N = pool.length + 1;
+  const all = [base, ...pool];
+  // IDF للتصنيفات وللكلمات
+  const gDf = {}; const wDf = {}; const docs = new Map();
+  for (const s of all) {
+    for (const g of new Set(s.genres || [])) gDf[g] = (gDf[g] || 0) + 1;
+    const tf = {};
+    for (const w of simTokens(`${s.synopsis || ''} ${s.title || ''}`)) tf[w] = (tf[w] || 0) + 1;
+    docs.set(s.id, tf);
+    for (const w of Object.keys(tf)) wDf[w] = (wDf[w] || 0) + 1;
+  }
+  const gIdf = (g) => Math.log(1 + N / (gDf[g] || 1));
+  const vec = (tf) => { const v = {}; let n = 0; for (const [w, c] of Object.entries(tf)) { const x = (1 + Math.log(c)) * Math.log(1 + N / (wDf[w] || 1)); v[w] = x; n += x * x; } return { v, n: Math.sqrt(n) || 1 }; };
+  const bv = vec(docs.get(base.id));
+  const bg = new Set(base.genres || []);
+  const bgW = [...bg].reduce((a, g) => a + gIdf(g), 0) || 1;
+  const bCast = new Set((base.cast || []).map((x) => String(x).trim()).filter(Boolean));
+  const norm = (x) => String(x || '').trim();
+  const maxViews = Math.max(1, ...all.map((s) => s.views || 0));
+  const scored = [];
+  for (const s of pool) {
+    const sg = new Set(s.genres || []);
+    let gShared = 0, gUnion = 0; const seen = new Set();
+    for (const g of [...bg, ...sg]) { if (seen.has(g)) continue; seen.add(g); const w = gIdf(g); gUnion += w; if (bg.has(g) && sg.has(g)) gShared += w; }
+    const genreScore = gUnion ? 38 * (0.6 * (gShared / bgW) + 0.4 * (gShared / gUnion)) : 0;
+    const sv = vec(docs.get(s.id)); let dot = 0;
+    for (const [w, x] of Object.entries(sv.v)) if (bv.v[w]) dot += x * bv.v[w];
+    const cos = dot / (sv.n * bv.n);
+    const plotScore = Math.min(30, cos * 100);
+    let cast = 0; for (const c of s.cast || []) if (bCast.has(norm(c))) cast += 6;
+    const sameFr = base.franchise_id && s.franchise_id === base.franchise_id;
+    let sc = genreScore + plotScore + Math.min(12, cast) + (sameFr ? 24 : 0);
+    if (norm(s.type) && norm(s.type) === norm(base.type)) sc += 8;
+    if (norm(s.country) && norm(s.country) === norm(base.country)) sc += 6;
+    const dy = Math.abs((toInt(s.year, 0) || 0) - (toInt(base.year, 0) || 0));
+    if (toInt(s.year, 0) && toInt(base.year, 0)) sc += dy <= 3 ? 4 : dy <= 8 ? 2 : 0;
+    sc += Math.min(3, (effectiveRating(s) || 0) / 10 * 3) + 2 * Math.log10(1 + (s.views || 0)) / Math.log10(1 + maxViews);
+    // يجب أن يشترك العملان في شيء جوهري: تصنيف أو قصة أو ممثل أو سلسلة
+    const solid = gShared > 0 || cos >= 0.06 || cast > 0 || sameFr;
+    if (solid && sc >= 14) scored.push({ s, sc });
+  }
+  scored.sort((a, b) => b.sc - a.sc || (b.s.views || 0) - (a.s.views || 0));
+  return scored.map((x) => x.s);
+}
 GET('/series/:id/related', 'none', ({ params, q }) => {
   const s = seriesById(params.id);
   if (!s) throw notFound('العمل غير موجود');
   const limit = clamp(toInt(q.limit, 12), 1, 50);
-  const score = (x) => (x.genres || []).filter((g) => (s.genres || []).includes(g)).length;
-  const l = visibleSeries().filter((x) => x.id !== s.id && score(x) > 0)
-    .sort((a, b) => score(b) - score(a) || (b.views || 0) - (a.views || 0)).slice(0, limit);
+  const l = relatedRank(s, visibleSeries().filter((x) => x.id !== s.id)).slice(0, limit);
   return { items: l.map(seriesPublic) };
 });
 POST('/series/:id/rating', 'user', ({ params, body, user }) => {
@@ -4122,8 +4202,9 @@ GET('/admin/broadcasts', 'admin', () => db.broadcasts.slice().reverse().map(broa
 // ════════════════════════════════════════════════════════════════════════
 // مفتاح حساب الخدمة من FIREBASE_SERVICE_ACCOUNT (JSON نصي كامل، أو base64 منه).
 // إن غاب أو كان غير صالح تُعطَّل الميزة بصمت ويبقى كل شيء كما كان.
-// الرسائل «بيانات فقط» (بلا حقل notification): التطبيق يعرضها محلياً بنفسه في
-// كل الحالات (مفتوح/خلفية/مغلق)، فلا يظهر الإشعار مرتين أبداً.
+// الرسالة هجينة: notification (يعرضها نظام أندرويد نفسه فوراً فوق التطبيقات والتطبيق مغلق
+// بلا تشغيل Dart) + data (للنقر ومنع التكرار) + أولوية HIGH + ttl 24 ساعة + قناة sedhok_headsup.
+// ملاحظة: رابط الإرسال الصحيح في FCM v1 هو  /messages:send  (وليس /messages).
 let fcmSa = null; let fcmSaTried = false;
 function fcmServiceAccount() {
   if (fcmSaTried) return fcmSa;
@@ -4166,18 +4247,54 @@ async function fcmAccessToken() {
 
 // يرسل إشعاراً لكل الأعضاء (الموضوع all). يعيد true عند نجاح FCM، ويرمي عند الفشل.
 // notificationId هو معرّف الإشعار كما يراه التطبيق ('bc_' + id) لمنع التكرار مع الفحص الدوري.
+/** يبني رسالة FCM الهجينة (topic أو token). كل قيم data نصوص (شرط FCM). */
+function buildFcmMessage({ topic, token, title, body, seriesId = '', notificationId = '' }) {
+  if (!topic && !token) throw new Error('topic or token required');
+  const t = String(title || '').slice(0, 120);
+  const b = String(body || '').slice(0, 400);
+  const nid = String(notificationId || '');
+  const message = {
+    notification: { title: t, body: b }, // يعرضه النظام مباشرة والتطبيق مغلق
+    data: { title: t, body: b, series_id: String(seriesId || ''), notification_id: nid },
+    android: {
+      priority: 'HIGH', // يوصل فوراً حتى في Doze
+      ttl: '86400s', // يبقى 24 ساعة إن كان الجهاز بلا إنترنت
+      notification: {
+        channel_id: 'sedhok_headsup', // القناة التي ينشئها التطبيق (Importance.max)
+        icon: 'ic_stat_sedhok',
+        color: '#1E5BFF',
+        notification_priority: 'PRIORITY_MAX',
+        visibility: 'PUBLIC',
+        default_sound: true,
+        default_vibrate_timings: true,
+        ...(nid ? { tag: nid } : {}), // نفس الوسم = يستبدل بدل أن يتكرر
+      },
+    },
+  };
+  if (topic) message.topic = topic; else message.token = token;
+  return { message };
+}
+
 async function sendFcmBroadcast({ title, body, seriesId, notificationId }) {
   const sa = fcmServiceAccount();
   if (!sa) return false;
-  const token = await fcmAccessToken();
-  const r = await fetch('https://fcm.googleapis.com/v1/projects/' + encodeURIComponent(sa.project_id) + '/messages', {
-    method: 'POST',
-    headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ message: { topic: 'all', data: { title: String(title || ''), body: String(body || ''), series_id: String(seriesId || ''), notification_id: String(notificationId || '') }, android: { priority: 'high' } } }),
-    signal: AbortSignal.timeout(10000),
-  });
-  if (!r.ok) { const t = await r.text().catch(() => ''); throw new Error('FCM HTTP ' + r.status + ' ' + String(t).slice(0, 200)); }
-  return true;
+  const payload = JSON.stringify(buildFcmMessage({ topic: 'all', title, body, seriesId, notificationId }));
+  const url = 'https://fcm.googleapis.com/v1/projects/' + encodeURIComponent(sa.project_id) + '/messages:send';
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const token = await fcmAccessToken();
+    const r = await fetch(url, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json; charset=UTF-8' },
+      body: payload,
+      signal: AbortSignal.timeout(10000),
+    });
+    if (r.ok) return true;
+    // رمز الوصول المخزّن قد يكون منتهياً/مرفوضاً: امسحه وأعد المحاولة مرة واحدة
+    if (r.status === 401 && attempt === 0) { fcmToken = null; fcmTokenExp = 0; continue; }
+    const t = await r.text().catch(() => '');
+    throw new Error('FCM HTTP ' + r.status + ' ' + String(t).slice(0, 300));
+  }
+  return false;
 }
 
 async function createBroadcast({ body, files }) {
@@ -5221,7 +5338,7 @@ VIEWS.notif=function(m){
   var ps=h('div',{cls:'dim',style:'margin-top:10px'},'الإشعارات الفورية (Push): …');
   var card=h('div',{cls:'card'},h('h2',{},'إرسال إشعار لكل المستخدمين'),h('label',{},'العنوان'),t,h('label',{},'النص'),b,h('label',{},'يفتح عملاً عند الضغط (اختياري)'),sel,h('div',{cls:'chk',style:'margin-top:12px'},hu,h('span',{},'إظهاره فوق الهاتف (إشعار منبثق)')),h('div',{style:'margin-top:12px'},h('button',{cls:'btn pri',on:{click:function(){guard(api('POST','/admin/notifications',{title:t.value,body:b.value,series_id:sel.value,heads_up:hu.checked}),'تم الإرسال').then(function(){t.value='';b.value='';hu.checked=false;load()})}}},'إرسال')),ps);
   m.appendChild(card);
-  api('GET','/admin/push/status').then(function(r){ps.textContent='الإشعارات الفورية (Push): '+(r.configured?'مفعّلة ✅':'غير مهيأة — أضف FIREBASE_SERVICE_ACCOUNT في Vercel')}).catch(function(){ps.textContent='الإشعارات الفورية (Push): تعذّر الفحص'});
+  api('GET','/admin/push/status').then(function(r){ps.textContent='الإشعارات الفورية (Push): '+(r.configured?'مفعّلة ✅':'غير مهيأة — أضف FIREBASE_SERVICE_ACCOUNT في Railway')}).catch(function(){ps.textContent='الإشعارات الفورية (Push): تعذّر الفحص'});
   m.appendChild(list);
   function load(){api('GET','/admin/notifications').then(function(rows){list.textContent='';list.appendChild(h('div',{cls:'card'},h('h3',{},'المُرسَلة ('+rows.length+')'),table(['العنوان','النص','',''],rows.map(function(n){return [n.title,n.body,[n.heads_up?h('span',{cls:'tag ok'},'منبثق'):null,h('span',{},' '+n.created_at)],act('حذف',function(){guard(api('DELETE','/admin/notifications/'+n.id)).then(load)},'danger')]}))))})}
   load();
