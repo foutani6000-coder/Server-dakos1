@@ -312,7 +312,9 @@ async function loadDb() {
   try { if (await mongoLoadDoc()) { fresh = false; console.log('  البيانات: MongoDB Atlas (' + MONGO_DB_NAME + ')'); } }
   catch (e) { throw new Error('تعذّر الاتصال بقاعدة البيانات: ' + String((e && e.message) || e).slice(0, 200)); }
   normalizeDb(fresh);
-  if (fresh) await saveNow(); // قاعدة Mongo فارغة تماماً: أول إنشاء للوثيقة (secret + الحساب الرسمي) بلا أي محتوى تجريبي
+  // حفظ فوري عند كل إقلاع: يثبّت secret المولّد حديثاً (إن كان فارغاً في
+  // Mongo) وافتراضيات normalizeDb. بلا فرق يكون الحفظ بلا أثر.
+  await saveNow();
 }
 let saving = null;
 function saveNow() {
@@ -839,11 +841,14 @@ async function mongoLoadDoc() {
   const hasMeta = !!(all.meta || []).length;
   if (dualIsDocEmpty(doc) && !hasMeta) return false;
   db = Object.assign(emptyDb(), doc);
+  // اللقطة قبل normalizeDb: إن كان secret فارغاً في Mongo وولّده normalizeDb
+  // في الذاكرة، يجب أن يظهر في فرق الحفظ التالي ليُحفظ نهائياً — وإلا تجدّد
+  // المفتاح عند كل إقلاع وماتت جلسات كل المستخدمين.
+  mongoSnapshot = cloneDoc(db);
   normalizeDb(false);
   const meta = (all.meta || [])[0];
   dualClock = Math.max(0, Number((meta && meta.mongo_clock) || 0));
   lastMongoClockSeen = dualClock;
-  mongoSnapshot = cloneDoc(db);
   return true; // الفهارس أُنشئت أعلاه بالتوازي مع القراءة
 }
 
