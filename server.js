@@ -27,7 +27,7 @@ const ENV_FILE = join(ROOT, '.env')
 if (existsSync(ENV_FILE)) process.loadEnvFile(ENV_FILE)
 
 // منطق الـ API كله (التحقق من تيليجرام، اللعبة، الإحالات، الإدارة) من ملفات المشروع
-const { handle, COMMIT } = await import('./netlify/functions/play.js')
+const { handle, COMMIT } = await import('./logic.js')
 
 const PORT = Number(process.env.PORT || 3000)
 const HOST = process.env.HOST || '0.0.0.0'
@@ -71,6 +71,7 @@ const json = (res, status, payload, headers = {}) =>
   send(res, status, JSON.stringify(payload), {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'private, no-store',
+    'Access-Control-Allow-Origin': '*',
     ...headers,
   })
 
@@ -441,7 +442,7 @@ async function readJson(req, res) {
 }
 async function forward(res, method, body) {
   const response = await handle({ method, text: async () => body }, process.env, store)
-  send(res, response.status, Buffer.from(await response.arrayBuffer()), Object.fromEntries(response.headers))
+  send(res, response.status, Buffer.from(await response.arrayBuffer()), { ...Object.fromEntries(response.headers), 'Access-Control-Allow-Origin': '*' })
 }
 // يبني action من الحقول المسموحة لهذا المسار فقط، والقيم الثابتة لا يمكن تغييرها
 function action(fixed, fields = []) {
@@ -634,6 +635,8 @@ export async function router(req, res) {
   })
   try {
     const method = req.method === 'HEAD' ? 'GET' : req.method
+    if (pathname.startsWith('/api/') && req.method === 'OPTIONS')
+      return send(res, 204, '', { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Methods': 'POST, OPTIONS', 'Access-Control-Allow-Headers': 'Content-Type', 'Access-Control-Max-Age': '86400' })
     if (pathname.startsWith('/api/')) {
       if (limited(req)) return json(res, 429, { error: 'slow' }, { 'Retry-After': '60' })
     }
