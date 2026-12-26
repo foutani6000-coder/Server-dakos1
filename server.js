@@ -657,6 +657,59 @@ export async function router(req, res) {
   }
 }
 
+// ─── رسالة الترحيب عند /start (long polling) ─────────────────────────────────
+const WEBAPP_URL = process.env.WEBAPP_URL || 'https://slarcoin.pages.dev/'
+const CHANNEL_URL = 'https://t.me/slarcoin'
+const WELCOME = `🚀 <b>Welcome to Slarcoin!</b>
+
+Your journey into orbit starts here. Slarcoin is a Telegram mini app where you play, collect and grow your coins every day.
+
+🎮 Play games
+🃏 Collect cards and solve the daily card puzzle
+✅ Complete tasks
+👥 Invite friends
+
+🎁 Your first-visit reward is waiting. Open the app and join the mission!`
+
+async function bot(method, body) {
+  const res = await fetch(`https://api.telegram.org/bot${process.env.BOT_TOKEN}/${method}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(40000),
+  })
+  const data = await res.json()
+  if (!data.ok) throw new Error(`${method}: ${data.description}`)
+  return data.result
+}
+
+async function welcomeLoop() {
+  let offset = 0
+  for (;;) {
+    try {
+      const updates = await bot('getUpdates', { offset, timeout: 30, allowed_updates: ['message'] })
+      for (const { update_id, message } of updates) {
+        offset = update_id + 1
+        if (message?.chat.type !== 'private' || !/^\/start(\s|$)/.test(message.text || '')) continue
+        await bot('sendMessage', {
+          chat_id: message.chat.id,
+          text: WELCOME,
+          parse_mode: 'HTML',
+          reply_markup: {
+            inline_keyboard: [
+              [{ text: '🚀 Open Slarcoin', web_app: { url: WEBAPP_URL } }],
+              [{ text: '📢 Join our Channel', url: CHANNEL_URL }],
+            ],
+          },
+        }).catch((error) => log('error', 'welcome failed', { error: error.message }))
+      }
+    } catch (error) {
+      log('error', 'bot polling failed', { error: error.message })
+      await new Promise((done) => setTimeout(done, 5000))
+    }
+  }
+}
+
 // ─── التشغيل والإيقاف ────────────────────────────────────────────────────────
 async function start() {
   const missing = ['BOT_TOKEN', 'MONGO_URL'].filter((name) => !process.env[name])
@@ -670,6 +723,7 @@ async function start() {
   server.requestTimeout = 30000
   server.headersTimeout = 15000
   server.listen(PORT, HOST, () => log('info', 'listening', { host: HOST, port: PORT }))
+  welcomeLoop()
 
   let stopping = false
   const stop = (signal) => {
@@ -696,4 +750,3 @@ start().catch((error) => {
   log('error', 'startup failed', { error: error.message })
   process.exit(1)
 })
-
