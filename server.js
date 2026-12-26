@@ -29,7 +29,7 @@ if (existsSync(ENV_FILE)) process.loadEnvFile(ENV_FILE)
 process.env.TELEGRAM_APP_URL ||= 'https://t.me/Slarcoin_bot'
 
 // منطق الـ API كله (التحقق من تيليجرام، اللعبة، الإحالات، الإدارة) من ملفات المشروع
-const { handle, COMMIT, control, settings, OWNER, K, gameFor } = await import('./logic.js')
+const { handle, COMMIT, control, settings, OWNER, K, gameFor, fields } = await import('./logic.js')
 
 const PORT = Number(process.env.PORT || 3000)
 const HOST = process.env.HOST || '0.0.0.0'
@@ -62,7 +62,6 @@ const SECURITY = {
   'X-Content-Type-Options': 'nosniff',
   'Referrer-Policy': 'no-referrer',
   'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
-  'Access-Control-Allow-Origin': '*',
 }
 
 function send(res, status, body, headers = {}) {
@@ -641,7 +640,10 @@ async function adminWeb(req, res) {
   if (text.length > (a.op === 'publishCards' ? 600000 : 50000)) return json(res, 413, { error: 'invalid' })
   if (a.op === 'meta') {
     const [raw] = await store([['GET', K('control')]])
-    return json(res, 200, { items: gameFor(settings(raw)).items.map((i) => i.id) })
+    return json(res, 200, {
+      items: gameFor(settings(raw)).items.map((i) => i.id),
+      rules: Object.fromEntries(Object.entries(fields).map(([k, f]) => [k, f[1]])),
+    })
   }
   // نفس دالة أدمن تيليجرام، بهوية المالك
   const now = Date.now()
@@ -661,6 +663,9 @@ button{cursor:pointer}button.on{background:#6b3fd4;color:#fff}fieldset{border:1p
 var KEY=location.pathname.split('/')[2],$=function(i){return document.getElementById(i)};
 function h(t,p){var e=document.createElement(t);Object.assign(e,p||{});for(var i=2;i<arguments.length;i++){var c=arguments[i];if(c!=null)e.append(c)}return e}
 function say(t){$('msg').textContent=t}
+function ask(t){return new Promise(function(done){var box=h('div');box.setAttribute('role','dialog');box.setAttribute('aria-modal','true');box.style.cssText='position:fixed;inset:0;z-index:99;background:#000a;display:flex;align-items:center;justify-content:center;padding:16px';
+var end=function(v){box.remove();done(v)},yes=h('button',{type:'button',id:'modal-ok',textContent:'تأكيد',className:'on',onclick:function(){end(true)}}),no=h('button',{type:'button',id:'modal-cancel',textContent:'إلغاء',onclick:function(){end(false)}});
+var inner=h('div',{className:'card'},h('p',{textContent:t}),yes,no);inner.style.cssText='background:Canvas;color:CanvasText;max-width:360px;width:100%';box.append(inner);document.body.append(box)})}
 function btn(t,f){return h('button',{type:'button',textContent:t,onclick:async function(){this.disabled=true;try{await f()}catch(e){say('خطأ: '+e.message)}this.disabled=false}})}
 async function api(body){say('جارٍ التنفيذ…');var r=await fetch('/api/admin/web',{method:'POST',headers:{'Content-Type':'application/json','x-admin-key':KEY},body:JSON.stringify(body)});var d=await r.json();if(!r.ok)throw Error(r.status+' '+JSON.stringify(d));say('تم');return d}
 var L={users:'المستخدمون',online:'المتصلون',banned:'المحظورون',pending:'بانتظار المراجعة',days:'النشطون آخر 7 أيام',feed:'النشاط',players:'اللاعبون',balance:'الرصيد',earned:'المكتسب',tickets:'التذاكر',total:'الإجمالي',policy:'الإعدادات',channel:'القناة',events:'الأحداث',refs:'المدعوون',ref:'دعاه',banReason:'سبب الحظر',published:'المنشور'};
@@ -677,7 +682,7 @@ if(extra)m.append(q,f,btn('بحث',function(){off=0;return load()}));else m.appe
 
 function userRow(x){var c=card(x);c.prepend(btn('فتح السجل',function(){return open(x.uid)}));return c}
 function reviewRow(x,reload){var c=card(x),why=h('input',{placeholder:'السبب (إلزامي، 3 أحرف)'}),id=x.quest.id,uid=String(x.uid);
-var act=function(k){return async function(){if(!confirm((k==='accept'?'قبول':'رفض')+' مهمة المستخدم '+uid+'؟'))return;await api({op:'review',kind:k,uid:uid,id:id,token:x.token,reason:why.value});await reload();say('تم')}};
+var act=function(k){return async function(){if(!await ask((k==='accept'?'قبول':'رفض')+' مهمة المستخدم '+uid+'؟'))return;await api({op:'review',kind:k,uid:uid,id:id,token:x.token,reason:why.value});await reload();say('تم')}};
 c.append(why,btn('قبول',act('accept')),btn('رفض',act('reject')),btn('فتح السجل',function(){return open(uid)}));return c}
 
 var rbox;
@@ -685,7 +690,7 @@ async function loadRecord(){var uid=$('uid').value.trim(),d=await api({op:'recor
 var why=h('input',{placeholder:'السبب (إلزامي)'}),n=h('input',{type:'number',min:0,placeholder:'القيمة n'}),idx=h('input',{type:'number',min:0,max:47,placeholder:'index: البطاقة 0-47 / التعزيز 0-3'}),out=h('div');
 var ops=[['ban','حظر'],['unban','رفع الحظر'],['credit','إضافة رصيد',1],['debit','خصم رصيد',1],['addTickets','إضافة تذاكر',1],['removeTickets','سحب تذاكر',1],['energy','ضبط الطاقة',1],['level','ضبط مستوى بطاقة',2],['boost','ضبط تعزيز',2],['resetTimers','تصفير المؤقتات']];
 var tools=h('div',{className:'card'},why,n,idx);ops.forEach(function(o){tools.append(btn(o[1],async function(){var b={op:'mutate',kind:o[0],uid:uid,rev:d.s.rev,reason:why.value};if(o[2]){if(n.value==='')throw Error('أدخل القيمة n');b.n=Number(n.value)}if(o[2]===2){if(idx.value==='')throw Error('أدخل index');b.index=Number(idx.value)}
-if(!confirm(o[1]+' للمستخدم '+uid+(o[2]?' بالقيمة '+n.value:'')+'؟'))return;var r=await api(b);await loadRecord();say('نجحت العملية: '+JSON.stringify(r))}))});
+if(!await ask(o[1]+' للمستخدم '+uid+(o[2]?' بالقيمة '+n.value:'')+'؟'))return;var r=await api(b);await loadRecord();say('نجحت العملية: '+JSON.stringify(r))}))});
 out.append(tools);(d.s.pending||[]).length&&out.append(h('p',null,'لديه مهام معلقة: ',btn('قائمة المراجعة',function(){tab('queue')})));out.append(card(d));rbox.replaceChildren(out)}
 
 function editor(o,k){var v=o[k];if(v&&typeof v==='object'){var fs=h('fieldset',null,h('legend',{textContent:k}));var draw=function(){while(fs.children.length>1)fs.lastChild.remove();Object.keys(o[k]).forEach(function(c){var row=h('div',null,editor(o[k],c));if(Array.isArray(o[k]))row.append(btn('نسخ',function(){o[k].splice(+c+1,0,structuredClone(o[k][c]));draw()}),btn('حذف',function(){o[k].splice(+c,1);draw()}));fs.append(row)})};draw();return fs}
@@ -698,8 +703,8 @@ record:['سجل مستخدم وتعديله',function(m){rbox=h('div');m.append(
 queue:['مراجعة المهام',list('queue',false,reviewRow)],
 history:['سجل الأدمن',list('history',false,card)],
 feed:['النشاط',list('feed',false,card)],
-save:['الإعدادات',function(m){var box=h('div');var load=async function(){var p=(await api({op:'dashboard'})).policy,raw=h('textarea',{dir:'ltr',rows:20});var form=h('div');Object.keys(p).forEach(function(k){if(k!=='v')form.append(editor(p,k))});
-var send=async function(x){if(!confirm('حفظ الإعدادات؟'))return;await api({op:'save',v:p.v,policy:x});await load();say('حُفظت الإعدادات')};
+save:['الإعدادات',function(m){var box=h('div');var load=async function(){var p=(await api({op:'dashboard'})).policy;p.rules=Object.assign({},(await api({op:'meta'})).rules,p.rules);var raw=h('textarea',{dir:'ltr',rows:20});var form=h('div');Object.keys(p).forEach(function(k){if(k!=='v')form.append(editor(p,k))});
+var send=async function(x){if(!await ask('حفظ الإعدادات؟'))return;await api({op:'save',v:p.v,policy:x});await load();say('حُفظت الإعدادات')};
 box.replaceChildren(h('p',{textContent:'الإصدار v: '+p.v}),form,btn('حفظ',function(){return send(p)}),h('details',null,h('summary',{textContent:'تحرير JSON الكامل (لإضافة حقول وعناصر)'}),raw,btn('تحميل القيم الحالية',function(){raw.value=JSON.stringify(p,null,2)}),btn('حفظ JSON',function(){return send(JSON.parse(raw.value))})))};m.append(btn('إعادة تحميل',load),box);load().catch(function(e){say(e.message)})}],
 index:['الفهرسة',function(m){var c=h('input',{value:'0'}),box=h('div');m.append(field('cursor',c),btn('فهرسة دفعة',async function(){var d=await api({op:'index',cursor:c.value});c.value=d.cursor;box.replaceChildren(card(d))}),btn('فهرسة الكل',async function(){var t=0,d;do{d=await api({op:'index',cursor:c.value});c.value=d.cursor;t+=d.found}while(d.cursor!=='0');box.textContent='فُهرس: '+t}),box)}],
 cards:['لغز البطاقات',function(m){var info=h('div'),f={},sel=[0,1,2].map(function(){return h('select')}),cv=h('canvas',{width:900,height:460}),photo='';
@@ -708,7 +713,7 @@ var items=[];var draw=async function(){var g=cv.getContext('2d');g.fillStyle='#1
 sel.forEach(function(x,i){x.onchange=draw;m.append(field('البطاقة '+(i+1),x))});
 var file=h('input',{type:'file',accept:'image/*',onchange:async function(){var b=await createImageBitmap(file.files[0]),r=Math.min(1,1200/b.width);cv.width=b.width*r;cv.height=b.height*r;cv.getContext('2d').drawImage(b,0,0,cv.width,cv.height);photo=cv.toDataURL('image/jpeg',.82).split(',')[1]}});
 var preview=async function(){items=(await api({op:'meta'})).items;var d=await api({op:'cardPost'});f.day.value=Math.floor(d.now/86400000);f.channel.value=d.channel;f.amount.value=d.policy.rules&&d.policy.rules.puzzle!=null?d.policy.rules.puzzle:15000;sel.forEach(function(x,i){x.replaceChildren.apply(x,items.map(function(id,n){return h('option',{value:n,textContent:n+' · '+id})}));x.value=d.published&&d.published.cards?d.published.cards[i]:i});cv.width=900;cv.height=460;await draw();info.replaceChildren(card({published:d.published,posting:d.posting,channel:d.channel}))};
-m.append(field('photo (اختياري بدل الصورة المولدة)',file),cv,h('br'),btn('معاينة',preview),btn('نشر في القناة',async function(){if(!photo)throw Error('اعمل معاينة أولًا');if(!confirm('نشر المنشور في القناة؟'))return;var r=await api({op:'publishCards',day:Number(f.day.value),channel:f.channel.value,amount:Number(f.amount.value),cards:sel.map(function(x){return Number(x.value)}),photo:photo});info.replaceChildren(card(r))}),info);preview().catch(function(e){say(e.message)})}]};
+m.append(field('photo (اختياري بدل الصورة المولدة)',file),cv,h('br'),btn('معاينة',preview),btn('نشر في القناة',async function(){if(!photo)throw Error('اعمل معاينة أولًا');if(!await ask('نشر المنشور في القناة؟'))return;var r=await api({op:'publishCards',day:Number(f.day.value),channel:f.channel.value,amount:Number(f.amount.value),cards:sel.map(function(x){return Number(x.value)}),photo:photo});info.replaceChildren(card(r))}),info);preview().catch(function(e){say(e.message)})}]};
 function tab(k){say('');$('main').replaceChildren();tabs[k][1]($('main'));[].forEach.call($('nav').children,function(b){b.className=b.id===k?'on':''})}
 Object.keys(tabs).forEach(function(k){$('nav').append(h('button',{id:k,textContent:tabs[k][0],onclick:function(){tab(k)}}))});tab('dashboard');
 </script></html>`
@@ -748,8 +753,6 @@ export async function router(req, res) {
   })
   try {
     const method = req.method === 'HEAD' ? 'GET' : req.method
-    if (pathname.startsWith('/api/') && req.method === 'OPTIONS')
-      return send(res, 204, '', { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Methods': 'POST, OPTIONS', 'Access-Control-Allow-Headers': 'Content-Type', 'Access-Control-Max-Age': '86400' })
     if (pathname.startsWith('/api/')) {
       if (limited(req)) return json(res, 429, { error: 'slow' }, { 'Retry-After': '60' })
     }

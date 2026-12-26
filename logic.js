@@ -1547,6 +1547,7 @@ export {
   K,
   OWNER,
   control,
+  fields,
   gameFor,
   handle,
   settings
