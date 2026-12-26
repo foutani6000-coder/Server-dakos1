@@ -12,7 +12,7 @@
 // مسارات اللاعب (عدا sync و presence) تتطلب rev، و version اختياري.
 // مسارات الإدارة للمالك فقط.
 
-import { randomUUID } from 'node:crypto'
+import { createHash, timingSafeEqual, randomUUID } from 'node:crypto'
 import { createServer } from 'node:http'
 import { createReadStream, existsSync } from 'node:fs'
 import { realpath, stat } from 'node:fs/promises'
@@ -21,6 +21,8 @@ import { pipeline } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 import { createGzip } from 'node:zlib'
 import { MongoClient, ObjectId } from 'mongodb'
+import { control, settings, OWNER, K } from './netlify/lib/control.js'
+import { gameFor } from './src/game.js'
 
 const ROOT = fileURLToPath(new URL('.', import.meta.url))
 const ENV_FILE = join(ROOT, '.env')
@@ -618,6 +620,114 @@ const GET = {
   '/health/ready': ready,
 }
 
+// ─── لوحة الأدمن على الويب ───────────────────────────────────────────────────
+// رابط سري بدل تسجيل الدخول: /admin/<المفتاح>. يُطبع في سجلات Railway عند التشغيل.
+const adminKey = () =>
+  process.env.ADMIN_WEB_KEY || createHash('sha256').update('admin-web:' + process.env.BOT_TOKEN).digest('hex').slice(0, 32)
+const isKey = () => true
+
+async function adminWeb(req, res) {
+  if (!isKey(req.headers['x-admin-key'])) return json(res, 401, { error: 'auth' })
+  const text = await readJson(req, res)
+  if (text === null) return
+  let a
+  try {
+    a = JSON.parse(text)
+  } catch {
+    return json(res, 400, { error: 'invalid' })
+  }
+  if (!a || typeof a.op !== 'string') return json(res, 400, { error: 'invalid' })
+  if (text.length > (a.op === 'publishCards' ? 600000 : 50000)) return json(res, 413, { error: 'invalid' })
+  if (a.op === 'meta') {
+    const [raw] = await store([['GET', K('control')]])
+    return json(res, 200, { items: gameFor(settings(raw)).items.map((i) => i.id) })
+  }
+  // نفس دالة أدمن تيليجرام، بهوية المالك
+  const now = Date.now()
+  const response = await control(store, { user: { id: Number(OWNER) } }, { ...a, type: 'admin' }, now, now, process.env)
+  send(res, response.status, Buffer.from(await response.arrayBuffer()), Object.fromEntries(response.headers))
+}
+
+const ADMIN_PAGE = String.raw`<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>لوحة إدارة Slarcoin</title>
+<style>:root{color-scheme:light dark}body{font:15px system-ui;margin:0 auto;max-width:900px;padding:12px}
+nav{display:flex;flex-wrap:wrap;gap:6px}button,input,select,textarea{font:inherit;padding:7px;margin:3px;border:1px solid #8886;border-radius:8px}
+button{cursor:pointer}button.on{background:#6b3fd4;color:#fff}fieldset{border:1px solid #8886;border-radius:8px;margin:6px 0;min-width:0}
+.card{border:1px solid #8886;border-radius:10px;padding:8px;margin:8px 0;overflow-x:auto}label{display:block}textarea{width:95%;min-height:70px}
+#msg{position:sticky;top:0;background:Canvas;padding:6px;font-weight:bold}canvas{max-width:100%}b.k{color:#8b63e8;margin-left:6px}</style>
+<h2>لوحة إدارة Slarcoin</h2><nav id="nav"></nav><div id="msg" role="status"></div><main id="main"></main>
+<script>
+var KEY=location.pathname.split('/')[2],$=function(i){return document.getElementById(i)};
+function h(t,p){var e=document.createElement(t);Object.assign(e,p||{});for(var i=2;i<arguments.length;i++){var c=arguments[i];if(c!=null)e.append(c)}return e}
+function say(t){$('msg').textContent=t}
+function btn(t,f){return h('button',{type:'button',textContent:t,onclick:async function(){this.disabled=true;try{await f()}catch(e){say('خطأ: '+e.message)}this.disabled=false}})}
+async function api(body){say('جارٍ التنفيذ…');var r=await fetch('/api/admin/web',{method:'POST',headers:{'Content-Type':'application/json','x-admin-key':KEY},body:JSON.stringify(body)});var d=await r.json();if(!r.ok)throw Error(r.status+' '+JSON.stringify(d));say('تم');return d}
+var L={users:'المستخدمون',online:'المتصلون',banned:'المحظورون',pending:'بانتظار المراجعة',days:'النشطون آخر 7 أيام',feed:'النشاط',players:'اللاعبون',balance:'الرصيد',earned:'المكتسب',tickets:'التذاكر',total:'الإجمالي',policy:'الإعدادات',channel:'القناة',events:'الأحداث',refs:'المدعوون',ref:'دعاه',banReason:'سبب الحظر',published:'المنشور'};
+function view(v){if(v===null||typeof v!=='object')return h('span',{textContent:String(v)});var d=h('div');Object.keys(v).forEach(function(k){var x=v[k],n=L[k]||k;d.append(x&&typeof x==='object'?h('details',{open:!Array.isArray(v)&&k!=='policy'&&k!=='s'},h('summary',{textContent:n}),view(x)):h('div',null,h('b',{className:'k',textContent:n}),view(x)))});return d}
+function field(label,el){return h('label',null,label+' ',el)}
+function card(x){return h('div',{className:'card'},view(x))}
+function open(){tab('record');$('uid').value=arguments[0];return loadRecord()}
+
+function list(op,extra,render){return function(m){var off=0,q=h('input',{placeholder:'معرف أو اسم مستخدم'}),f=h('select'),box=h('div');
+[['','الأحدث نشاطًا'],['new','الجدد'],['leaders','المتصدرون'],['today','نشطو اليوم'],['banned','المحظورون']].forEach(function(o){f.append(h('option',{value:o[0],textContent:o[1]}))});
+var load=async function(){var b={op:op,offset:off};if(extra){b.q=q.value;b.filter=f.value}var d=await api(b);var rows=d.players||d.reviews||d.log;box.replaceChildren(h('p',{textContent:'الإجمالي: '+d.total+' — من '+(off+1)}));rows.forEach(function(x){box.append(render(x,load))});if(!rows.length)box.append('لا نتائج');next.hidden=off+20>=d.total;prev.hidden=!off};
+var prev=btn('السابق',function(){off=Math.max(0,off-20);return load()}),next=btn('التالي',function(){off+=20;return load()});
+if(extra)m.append(q,f,btn('بحث',function(){off=0;return load()}));else m.append(btn('تحديث',load));m.append(box,prev,next);load().catch(function(e){say(e.message)})}}
+
+function userRow(x){var c=card(x);c.prepend(btn('فتح السجل',function(){return open(x.uid)}));return c}
+function reviewRow(x,reload){var c=card(x),why=h('input',{placeholder:'السبب (إلزامي، 3 أحرف)'}),id=x.quest.id,uid=String(x.uid);
+var act=function(k){return async function(){if(!confirm((k==='accept'?'قبول':'رفض')+' مهمة المستخدم '+uid+'؟'))return;await api({op:'review',kind:k,uid:uid,id:id,token:x.token,reason:why.value});await reload();say('تم')}};
+c.append(why,btn('قبول',act('accept')),btn('رفض',act('reject')),btn('فتح السجل',function(){return open(uid)}));return c}
+
+var rbox;
+async function loadRecord(){var uid=$('uid').value.trim(),d=await api({op:'record',uid:uid});
+var why=h('input',{placeholder:'السبب (إلزامي)'}),n=h('input',{type:'number',min:0,placeholder:'القيمة n'}),idx=h('input',{type:'number',min:0,max:47,placeholder:'index: البطاقة 0-47 / التعزيز 0-3'}),out=h('div');
+var ops=[['ban','حظر'],['unban','رفع الحظر'],['credit','إضافة رصيد',1],['debit','خصم رصيد',1],['addTickets','إضافة تذاكر',1],['removeTickets','سحب تذاكر',1],['energy','ضبط الطاقة',1],['level','ضبط مستوى بطاقة',2],['boost','ضبط تعزيز',2],['resetTimers','تصفير المؤقتات']];
+var tools=h('div',{className:'card'},why,n,idx);ops.forEach(function(o){tools.append(btn(o[1],async function(){var b={op:'mutate',kind:o[0],uid:uid,rev:d.s.rev,reason:why.value};if(o[2]){if(n.value==='')throw Error('أدخل القيمة n');b.n=Number(n.value)}if(o[2]===2){if(idx.value==='')throw Error('أدخل index');b.index=Number(idx.value)}
+if(!confirm(o[1]+' للمستخدم '+uid+(o[2]?' بالقيمة '+n.value:'')+'؟'))return;var r=await api(b);await loadRecord();say('نجحت العملية: '+JSON.stringify(r))}))});
+out.append(tools);(d.s.pending||[]).length&&out.append(h('p',null,'لديه مهام معلقة: ',btn('قائمة المراجعة',function(){tab('queue')})));out.append(card(d));rbox.replaceChildren(out)}
+
+function editor(o,k){var v=o[k];if(v&&typeof v==='object'){var fs=h('fieldset',null,h('legend',{textContent:k}));var draw=function(){while(fs.children.length>1)fs.lastChild.remove();Object.keys(o[k]).forEach(function(c){var row=h('div',null,editor(o[k],c));if(Array.isArray(o[k]))row.append(btn('نسخ',function(){o[k].splice(+c+1,0,structuredClone(o[k][c]));draw()}),btn('حذف',function(){o[k].splice(+c,1);draw()}));fs.append(row)})};draw();return fs}
+var e=h('input');if(typeof v==='boolean'){e.type='checkbox';e.checked=v;e.onchange=function(){o[k]=e.checked}}else if(typeof v==='number'){e.type='number';e.step='any';e.value=v;e.oninput=function(){o[k]=Number(e.value)}}else if(typeof v==='string'){e=h('textarea',{value:v,rows:1});e.style.minHeight='34px';e.oninput=function(){o[k]=e.value}}else{e.value=JSON.stringify(v);e.onchange=function(){o[k]=JSON.parse(e.value)}}return field(k,e)}
+
+var tabs={
+dashboard:['الإحصائيات',function(m){var box=h('div'),load=async function(){box.replaceChildren(view(await api({op:'dashboard'})))};m.append(btn('تحديث',load),box);load().catch(function(e){say(e.message)})}],
+users:['المستخدمون',list('users',true,userRow)],
+record:['سجل مستخدم وتعديله',function(m){rbox=h('div');m.append(h('input',{id:'uid',placeholder:'uid'}),btn('عرض السجل',loadRecord),rbox)}],
+queue:['مراجعة المهام',list('queue',false,reviewRow)],
+history:['سجل الأدمن',list('history',false,card)],
+feed:['النشاط',list('feed',false,card)],
+save:['الإعدادات',function(m){var box=h('div');var load=async function(){var p=(await api({op:'dashboard'})).policy,raw=h('textarea',{dir:'ltr',rows:20});var form=h('div');Object.keys(p).forEach(function(k){if(k!=='v')form.append(editor(p,k))});
+var send=async function(x){if(!confirm('حفظ الإعدادات؟'))return;await api({op:'save',v:p.v,policy:x});await load();say('حُفظت الإعدادات')};
+box.replaceChildren(h('p',{textContent:'الإصدار v: '+p.v}),form,btn('حفظ',function(){return send(p)}),h('details',null,h('summary',{textContent:'تحرير JSON الكامل (لإضافة حقول وعناصر)'}),raw,btn('تحميل القيم الحالية',function(){raw.value=JSON.stringify(p,null,2)}),btn('حفظ JSON',function(){return send(JSON.parse(raw.value))})))};m.append(btn('إعادة تحميل',load),box);load().catch(function(e){say(e.message)})}],
+index:['الفهرسة',function(m){var c=h('input',{value:'0'}),box=h('div');m.append(field('cursor',c),btn('فهرسة دفعة',async function(){var d=await api({op:'index',cursor:c.value});c.value=d.cursor;box.replaceChildren(card(d))}),btn('فهرسة الكل',async function(){var t=0,d;do{d=await api({op:'index',cursor:c.value});c.value=d.cursor;t+=d.found}while(d.cursor!=='0');box.textContent='فُهرس: '+t}),box)}],
+cards:['لغز البطاقات',function(m){var info=h('div'),f={},sel=[0,1,2].map(function(){return h('select')}),cv=h('canvas',{width:900,height:460}),photo='';
+['day','channel','amount'].forEach(function(k){f[k]=h('input');m.append(field(k,f[k]))});
+var items=[];var draw=async function(){var g=cv.getContext('2d');g.fillStyle='#1b0f3b';g.fillRect(0,0,900,460);for(var i=0;i<3;i++){var img=new Image();img.src='/admin/art/'+items[sel[i].value]+'.webp';await img.decode();g.drawImage(img,20+i*295,80,270,320);g.fillStyle='#fff';g.font='bold 44px system-ui';g.fillText(String(i+1),145+i*295,55)}photo=cv.toDataURL('image/jpeg',.85).split(',')[1]};
+sel.forEach(function(x,i){x.onchange=draw;m.append(field('البطاقة '+(i+1),x))});
+var file=h('input',{type:'file',accept:'image/*',onchange:async function(){var b=await createImageBitmap(file.files[0]),r=Math.min(1,1200/b.width);cv.width=b.width*r;cv.height=b.height*r;cv.getContext('2d').drawImage(b,0,0,cv.width,cv.height);photo=cv.toDataURL('image/jpeg',.82).split(',')[1]}});
+var preview=async function(){items=(await api({op:'meta'})).items;var d=await api({op:'cardPost'});f.day.value=Math.floor(d.now/86400000);f.channel.value=d.channel;f.amount.value=d.policy.rules&&d.policy.rules.puzzle!=null?d.policy.rules.puzzle:15000;sel.forEach(function(x,i){x.replaceChildren.apply(x,items.map(function(id,n){return h('option',{value:n,textContent:n+' · '+id})}));x.value=d.published&&d.published.cards?d.published.cards[i]:i});cv.width=900;cv.height=460;await draw();info.replaceChildren(card({published:d.published,posting:d.posting,channel:d.channel}))};
+m.append(field('photo (اختياري بدل الصورة المولدة)',file),cv,h('br'),btn('معاينة',preview),btn('نشر في القناة',async function(){if(!photo)throw Error('اعمل معاينة أولًا');if(!confirm('نشر المنشور في القناة؟'))return;var r=await api({op:'publishCards',day:Number(f.day.value),channel:f.channel.value,amount:Number(f.amount.value),cards:sel.map(function(x){return Number(x.value)}),photo:photo});info.replaceChildren(card(r))}),info);preview().catch(function(e){say(e.message)})}]};
+function tab(k){say('');$('main').replaceChildren();tabs[k][1]($('main'));[].forEach.call($('nav').children,function(b){b.className=b.id===k?'on':''})}
+Object.keys(tabs).forEach(function(k){$('nav').append(h('button',{id:k,textContent:tabs[k][0],onclick:function(){tab(k)}}))});tab('dashboard');
+</script></html>`
+
+function adminRoute(req, res, pathname) {
+  const art = pathname.match(/^\/admin\/art\/(\w+)\.webp$/)
+  if (art) {
+    const path = join(ROOT, 'src/cards', art[1] + '.webp')
+    if (!existsSync(path)) return send(res, 404, 'not found')
+    res.writeHead(200, { ...SECURITY, 'Content-Type': 'image/webp' })
+    return pipeline(createReadStream(path), res, () => {})
+  }
+  const ok = isKey(pathname.split('/')[2])
+  const page = ok ? ADMIN_PAGE : '<meta charset="utf-8"><p dir="rtl">افتح رابط الإدارة الخاص الظاهر في سجلات Railway.</p>'
+  send(res, ok || pathname === '/admin' ? 200 : 404, page, {
+    'Content-Type': 'text/html; charset=utf-8',
+    'Cache-Control': 'private, no-store',
+  })
+}
+
 // ─── الموجّه ─────────────────────────────────────────────────────────────────
 export async function router(req, res) {
   const started = Date.now(),
@@ -642,10 +752,12 @@ export async function router(req, res) {
     if (pathname.startsWith('/api/')) {
       if (limited(req)) return json(res, 429, { error: 'slow' }, { 'Retry-After': '60' })
     }
+    if (pathname === '/api/admin/web' && req.method === 'POST') return await adminWeb(req, res)
     if (Object.hasOwn(POST, pathname)) {
       if (req.method !== 'POST') return json(res, 405, { error: 'method' }, { Allow: 'POST' })
       return await POST[pathname](req, res)
     }
+    if (method === 'GET' && /^\/admin(\/|$)/.test(pathname)) return adminRoute(req, res, pathname)
     const get = Object.hasOwn(GET, pathname) ? GET[pathname] : pathname.startsWith('/assets/') ? asset : null
     if (!get) return notFound(res)
     if (method !== 'GET') return json(res, 405, { error: 'method' }, { Allow: 'GET, HEAD' })
@@ -729,6 +841,7 @@ async function start() {
   server.headersTimeout = 15000
   server.listen(PORT, HOST, () => log('info', 'listening', { host: HOST, port: PORT }))
   welcomeLoop()
+  console.log('Admin panel path: /admin/' + adminKey())
 
   let stopping = false
   const stop = (signal) => {
