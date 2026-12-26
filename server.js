@@ -661,7 +661,7 @@ async function start() {
   if (missing.length) throw new Error('متغيرات ناقصة: ' + missing.join(', '))
   if (!/^https:\/\/t\.me\/[A-Za-z0-9_]+(?:\/[A-Za-z0-9_]+)?$/.test(process.env.TELEGRAM_APP_URL))
     throw new Error('TELEGRAM_APP_URL غير صالح، مثال: https://t.me/YourBot/app')
-  if (!existsSync(join(DIST, 'index.html'))) throw new Error('لا يوجد dist/index.html — نفّذ: npm run build')
+  // الواجهة على Cloudflare Pages؛ غياب dist يعني وضع API فقط
   await connectMongo(process.env.MONGO_URL)
   log('info', 'database connected')
 
