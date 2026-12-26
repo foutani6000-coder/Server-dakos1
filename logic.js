@@ -1331,9 +1331,6 @@ var views = new Set(
     " "
   )
 );
-function handler(req) {
-  return handle(req, process.env);
-}
 async function handle(req, env, store) {
   const redis = store ?? ((commands) => pipeline(env, commands));
   if (req.method !== "POST") return output({ error: "method" }, 405);
@@ -1547,7 +1544,10 @@ async function handle(req, env, store) {
 }
 export {
   COMMIT,
-  handler as default,
+  K,
+  OWNER,
+  control,
+  gameFor,
   handle,
-  verify
+  settings
 };

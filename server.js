@@ -21,8 +21,6 @@ import { pipeline } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 import { createGzip } from 'node:zlib'
 import { MongoClient, ObjectId } from 'mongodb'
-import { control, settings, OWNER, K } from './netlify/lib/control.js'
-import { gameFor } from './src/game.js'
 
 const ROOT = fileURLToPath(new URL('.', import.meta.url))
 const ENV_FILE = join(ROOT, '.env')
@@ -31,7 +29,7 @@ if (existsSync(ENV_FILE)) process.loadEnvFile(ENV_FILE)
 process.env.TELEGRAM_APP_URL ||= 'https://t.me/Slarcoin_bot'
 
 // منطق الـ API كله (التحقق من تيليجرام، اللعبة، الإحالات، الإدارة) من ملفات المشروع
-const { handle, COMMIT } = await import('./logic.js')
+const { handle, COMMIT, control, settings, OWNER, K, gameFor } = await import('./logic.js')
 
 const PORT = Number(process.env.PORT || 3000)
 const HOST = process.env.HOST || '0.0.0.0'
@@ -624,7 +622,10 @@ const GET = {
 // رابط سري بدل تسجيل الدخول: /admin/<المفتاح>. يُطبع في سجلات Railway عند التشغيل.
 const adminKey = () =>
   process.env.ADMIN_WEB_KEY || createHash('sha256').update('admin-web:' + process.env.BOT_TOKEN).digest('hex').slice(0, 32)
-const isKey = () => true
+const isKey = (value) => {
+  const a = Buffer.from(String(value || '')), b = Buffer.from(adminKey())
+  return a.length === b.length && timingSafeEqual(a, b)
+}
 
 async function adminWeb(req, res) {
   if (!isKey(req.headers['x-admin-key'])) return json(res, 401, { error: 'auth' })
