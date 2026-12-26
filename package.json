@@ -1,16 +1,34 @@
 {
-  "name": "sedhok-server",
-  "version": "1.0.0",
+  "name": "slarcoin-orbit",
+  "version": "12.2.0",
+  "type": "module",
   "private": true,
-  "description": "Sedhok API server (dual database: MongoDB Atlas primary + Neon backup)",
-  "main": "server.js",
+  "engines": {
+    "node": ">=22.12.0"
+  },
   "scripts": {
+    "dev": "vite",
+    "build": "vite build && node scripts/manifest.js",
+    "preview": "vite preview",
+    "test": "node test/game.test.js && node test/api.test.js && node test/control.test.js",
     "start": "node server.js"
   },
-  "engines": {
-    "node": ">=18"
-  },
   "dependencies": {
-    "mongodb": "^6.0.0"
+    "@fontsource-variable/alexandria": "^6.0.0",
+    "@fontsource-variable/cairo": "^6.0.0",
+    "@fontsource-variable/outfit": "^6.0.0",
+    "@tonconnect/ui": "^6.2.2",
+    "lucide-react": "^1.96.0",
+    "mongodb": "^7.0.0",
+    "qrcode.react": "^4.2.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^5.2.0",
+    "esbuild": "^0.28.2",
+    "ioredis-mock": "^9.0.0",
+    "prettier": "^3.10.3",
+    "vite": "^7.3.8"
   }
 }
