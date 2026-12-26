@@ -1,8 +1,8 @@
 // Slarcoin · Orbit — خادم الإنتاج: Node.js 22.12+ و MongoDB على Railway
 //
 // الإعداد:  npm install mongodb  ثم  npm run build  ثم  node server.js
-// المتغيرات المطلوبة: BOT_TOKEN, TELEGRAM_APP_URL, MONGO_URL
-// الاختيارية: MONGO_DB, TELEGRAM_CHANNEL, SITE_URL, PORT, HOST, RATE_LIMIT, STATIC_DIR
+// المتغيرات المطلوبة: BOT_TOKEN, MONGO_URL
+// الاختيارية: TELEGRAM_APP_URL (الافتراضي https://t.me/Slarcoin_bot), MONGO_DB, TELEGRAM_CHANNEL, SITE_URL, PORT, HOST, RATE_LIMIT, STATIC_DIR
 // MongoDB يجب أن يعمل كـ replica set (المعاملات مطلوبة).
 //
 // كل مسار معرّف بشكل مستقل في جدول «المسارات» أسفل الملف.
@@ -25,6 +25,8 @@ import { MongoClient, ObjectId } from 'mongodb'
 const ROOT = fileURLToPath(new URL('.', import.meta.url))
 const ENV_FILE = join(ROOT, '.env')
 if (existsSync(ENV_FILE)) process.loadEnvFile(ENV_FILE)
+// رابط البوت: منه يُبنى رابط الدعوة  <الرابط>?startapp=ref_<معرف تيليجرام>
+process.env.TELEGRAM_APP_URL ||= 'https://t.me/Slarcoin_bot'
 
 // منطق الـ API كله (التحقق من تيليجرام، اللعبة، الإحالات، الإدارة) من ملفات المشروع
 const { handle, COMMIT } = await import('./logic.js')
@@ -60,6 +62,7 @@ const SECURITY = {
   'X-Content-Type-Options': 'nosniff',
   'Referrer-Policy': 'no-referrer',
   'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
+  'Access-Control-Allow-Origin': '*',
 }
 
 function send(res, status, body, headers = {}) {
@@ -71,7 +74,6 @@ const json = (res, status, payload, headers = {}) =>
   send(res, status, JSON.stringify(payload), {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'private, no-store',
-    'Access-Control-Allow-Origin': '*',
     ...headers,
   })
 
@@ -442,7 +444,7 @@ async function readJson(req, res) {
 }
 async function forward(res, method, body) {
   const response = await handle({ method, text: async () => body }, process.env, store)
-  send(res, response.status, Buffer.from(await response.arrayBuffer()), { ...Object.fromEntries(response.headers), 'Access-Control-Allow-Origin': '*' })
+  send(res, response.status, Buffer.from(await response.arrayBuffer()), Object.fromEntries(response.headers))
 }
 // يبني action من الحقول المسموحة لهذا المسار فقط، والقيم الثابتة لا يمكن تغييرها
 function action(fixed, fields = []) {
@@ -657,11 +659,10 @@ export async function router(req, res) {
 
 // ─── التشغيل والإيقاف ────────────────────────────────────────────────────────
 async function start() {
-  const missing = ['BOT_TOKEN', 'TELEGRAM_APP_URL', 'MONGO_URL'].filter((name) => !process.env[name])
+  const missing = ['BOT_TOKEN', 'MONGO_URL'].filter((name) => !process.env[name])
   if (missing.length) throw new Error('متغيرات ناقصة: ' + missing.join(', '))
   if (!/^https:\/\/t\.me\/[A-Za-z0-9_]+(?:\/[A-Za-z0-9_]+)?$/.test(process.env.TELEGRAM_APP_URL))
     throw new Error('TELEGRAM_APP_URL غير صالح، مثال: https://t.me/YourBot/app')
-  // الواجهة على Cloudflare Pages؛ غياب dist يعني وضع API فقط
   await connectMongo(process.env.MONGO_URL)
   log('info', 'database connected')
 
@@ -695,3 +696,4 @@ start().catch((error) => {
   log('error', 'startup failed', { error: error.message })
   process.exit(1)
 })
+
