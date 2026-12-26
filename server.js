@@ -736,6 +736,10 @@ function adminRoute(req, res, pathname) {
 
 // ─── الموجّه ─────────────────────────────────────────────────────────────────
 export async function router(req, res) {
+  res.setHeader('Access-Control-Allow-Origin', '*')
+  res.setHeader('Access-Control-Allow-Headers', 'content-type, x-admin-key')
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
+  if (req.method === 'OPTIONS') { res.writeHead(204); return res.end() }
   const started = Date.now(),
     id = randomUUID(),
     pathname = req.url.split('?')[0]
