@@ -734,6 +734,34 @@ function adminRoute(req, res, pathname) {
   })
 }
 
+// ─── ترجمة عناوين المهام تلقائياً حسب لغة التطبيق ───────────────────────────
+const LANGS = { ar: 'ar', en: 'en', es: 'es', fr: 'fr', hi: 'hi', ru: 'ru', zh: 'zh-CN' }
+
+async function translateTitle(req, res) {
+  const text = await readJson(req, res)
+  if (text === null) return
+  let input
+  try {
+    input = JSON.parse(text)
+  } catch {
+    return json(res, 400, { error: 'invalid' })
+  }
+  const lang = Object.hasOwn(LANGS, input?.lang) ? LANGS[input.lang] : null
+  const [raw] = await store([['GET', K('control')]])
+  // تُترجم عناوين المهام المحفوظة فقط، وليس أي نص يرسله العميل
+  const title = settings(raw).quests.find((q) => q.id === input?.id)?.title
+  if (!lang || !title) return json(res, 404, { error: 'missing' })
+  const key = K('tr:' + lang + ':' + createHash('sha1').update(title).digest('hex'))
+  const [cached] = await store([['GET', key]])
+  if (cached) return json(res, 200, { title: cached })
+  const url = 'https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&dt=t&tl=' + lang
+  const response = await fetch(url + '&q=' + encodeURIComponent(title), { signal: AbortSignal.timeout(5000) })
+  if (!response.ok) return json(res, 502, { error: 'translate' })
+  const out = (await response.json())[0].map((part) => part[0]).join('')
+  await store([['SET', key, out, 'EX', 2592000]])
+  json(res, 200, { title: out })
+}
+
 // ─── الموجّه ─────────────────────────────────────────────────────────────────
 export async function router(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*')
@@ -761,6 +789,7 @@ export async function router(req, res) {
       if (limited(req)) return json(res, 429, { error: 'slow' }, { 'Retry-After': '60' })
     }
     if (pathname === '/api/admin/web' && req.method === 'POST') return await adminWeb(req, res)
+    if (pathname === '/api/translate' && req.method === 'POST') return await translateTitle(req, res)
     if (Object.hasOwn(POST, pathname)) {
       if (req.method !== 'POST') return json(res, 405, { error: 'method' }, { Allow: 'POST' })
       return await POST[pathname](req, res)
