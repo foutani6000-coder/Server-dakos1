@@ -691,13 +691,18 @@ async function welcomeLoop() {
       for (const { update_id, message } of updates) {
         offset = update_id + 1
         if (message?.chat.type !== 'private' || !/^\/start(\s|$)/.test(message.text || '')) continue
+        // رابط الإحالة ?start=ref_ يصل هنا، فنمرره للتطبيق عبر startapp حتى تُحتسب الدعوة
+        const ref = message.text.split(/\s+/)[1]
+        const open = /^ref_[1-9][0-9]{0,15}$/.test(ref || '')
+          ? { url: `${process.env.TELEGRAM_APP_URL}?startapp=${ref}` }
+          : { web_app: { url: WEBAPP_URL } }
         await bot('sendMessage', {
           chat_id: message.chat.id,
           text: WELCOME,
           parse_mode: 'HTML',
           reply_markup: {
             inline_keyboard: [
-              [{ text: '🚀 Open Slarcoin', web_app: { url: WEBAPP_URL } }],
+              [{ text: '🚀 Open Slarcoin', ...open }],
               [{ text: '📢 Join our Channel', url: CHANNEL_URL }],
             ],
           },
