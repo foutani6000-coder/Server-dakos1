@@ -1685,6 +1685,9 @@ async function store(env = process.env) {
 				const before = a.xp;
 				a.name = name;
 				if (telegram) a.telegram = telegram;
+				// مكافأة الترحيب تُضاف تلقائيًا عند أول دخول (/start أو فتح التطبيق) دون الضغط على أي زر
+				const autoWelcome = type === "profile" && !config.panel && a.welcomeAt === null && !a.blocked && enabled(policy, "welcomeGift") && !policy.disabled.includes("maintenance");
+				const action = autoWelcome ? "welcomeGift" : type;
 				if (type === "planet") customize(a, input, policy);
 				else if (type === "preferences") updatePreferences(a, input);
 				else if (type === "startAd") {
@@ -1700,7 +1703,7 @@ async function store(env = process.env) {
 						id: input.code,
 						fields: { remaining: promo.remaining - 1 }
 					});
-				} else if (type !== "profile") {
+				} else if (action !== "profile") {
 					if (type === "ad") {
 						const elapsed = now - a.pendingAd;
 						check(policy.adVideo && a.pendingAd && a.adRevision === policy.version && elapsed >= policy.adSeconds * 1e3 && elapsed <= 18e5, "أكمل المشاهدة أولًا أو أعد فتح الإعلان");
@@ -1708,13 +1711,13 @@ async function store(env = process.env) {
 					}
 					if (type === "channel" || type === "mission") check(config.verified, "انضم إلى القناة ثم أعد التحقق");
 					let inviter;
-					if (type === "welcomeGift" && a.pendingRef) {
+					if (action === "welcomeGift" && a.pendingRef) {
 						inviter = await read(a.pendingRef, opt);
 						if (enabled(policy, "invite") && inviter && !inviter.account.blocked) a.ref = a.pendingRef;
 						delete a.pendingRef;
 					}
 					const reference = randomUUID().toUpperCase();
-					apply(a, type, {
+					apply(a, action, {
 						...input,
 						reference
 					}, now, {
@@ -1731,13 +1734,13 @@ async function store(env = process.env) {
 							};
 						}
 					});
-					if (enabled(policy, "invite") && a.ref && (type === "welcomeGift" || type === "ad" && a.totalAds <= 3)) {
+					if (enabled(policy, "invite") && a.ref && (action === "welcomeGift" || type === "ad" && a.totalAds <= 3)) {
 						inviter ??= await read(a.ref, opt);
 						const parent = inviter?.account;
 						if (parent && !parent.blocked) {
 							const old = parent.xp;
 							updateDay(parent, now);
-							if (type === "welcomeGift") registerFriend(parent, a, now, policy);
+							if (action === "welcomeGift") registerFriend(parent, a, now, policy);
 							updateFriend(parent, a.id, a.totalAds, now, policy);
 							saveAccount(writes, inviter, parent, parent.xp - old, now);
 						}
@@ -2187,6 +2190,25 @@ function createApp(db, env = process.env, rateFeed = createRateFeed(env.RATES_UR
 		} catch (error) {
 			console.warn("Saving referral failed:", error.name);
 			return res.status(503).end();
+		}
+		// إضافة مكافأة الترحيب فور إرسال /start. إن فشلت هنا تُضاف عند فتح التطبيق
+		if (reply && message.from?.id && !message.from.is_bot) try {
+			const from = message.from;
+			const config = await configForUsers();
+			const now = Date.now();
+			const account = await db.run({
+				id: String(from.id),
+				name: String(from.first_name || "صديقي").slice(0, 40),
+				ref: "",
+				telegram: {
+					lastName: String(from.last_name || "").slice(0, 64),
+					username: String(from.username || "").slice(0, 64),
+					language: String(from.language_code || "").slice(0, 20)
+				}
+			}, "profile", {}, config, now);
+			if (account.welcomeAt === now) reply.text += "\n\n🎁 <b>أُضيفت مكافأة الترحيب " + (config.rules.pay.welcomeGift / 100).toFixed(2) + "$ إلى رصيدك تلقائيًا</b>";
+		} catch (error) {
+			console.warn("Automatic welcome gift failed:", error.name);
 		}
 		if (reply) try {
 			await telegram(token, "sendMessage", reply);
