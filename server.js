@@ -2149,6 +2149,7 @@ function createApp(db, env = process.env, rateFeed = createRateFeed(env.RATES_UR
 			res.set("Access-Control-Allow-Origin", corsOrigin);
 			res.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
 			res.set("Access-Control-Allow-Headers", "Content-Type, Authorization");
+			res.set("Access-Control-Max-Age", "86400");
 			if (req.method === "OPTIONS") return res.status(204).end();
 		}
 		if (req.path === "/health" || req.path === "/config.json" || req.path.startsWith("/api/")) res.set("Cache-Control", "no-store");
