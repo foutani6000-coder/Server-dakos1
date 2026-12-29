@@ -1673,9 +1673,11 @@ async function store(env = process.env) {
 				let row = await read(id, opt);
 				if (!row) {
 					check(type !== "welcomeGift", "افتح التطبيق أولًا لاستلام مكافأة الترحيب");
-					const parent = enabled(policy, "invite") && ref && ref !== id && await read(ref, opt);
+					// الإحالة تأتي من رابط التطبيق، أو من رابط البوت ?start= المحفوظ عند إرسال /start
+					const invitedBy = ref || (await control.findOne({ _id: "ref:" + id }, opt))?.ref;
+					const parent = enabled(policy, "invite") && invitedBy && invitedBy !== id && await read(invitedBy, opt);
 					row = { account: createAccount(id, name, "", now) };
-					if (parent && !parent.account.blocked) row.account.pendingRef = ref;
+					if (parent && !parent.account.blocked) row.account.pendingRef = invitedBy;
 				}
 				const a = row.account;
 				allow(a, type, input, policy);
@@ -1977,6 +1979,8 @@ async function store(env = process.env) {
 		}
 		return {
 			run,
+			// أول دعوة يصل بها المستخدم هي المعتمدة
+			rememberRef: (id, ref) => control.updateOne({ _id: "ref:" + id }, { $setOnInsert: { ref, at: Date.now() } }, { upsert: true }),
 			world,
 			admin,
 			rules,
@@ -2080,8 +2084,9 @@ function welcomeMessage(message, cfg, appUrl) {
 	const command = text.match(/^\/start(?:@\w+)?(?:\s+([\w-]{1,64}))?\s*$/);
 	if (!command || message.chat?.type !== "private") return null;
 	const param = command[1];
-	const link = "https://t.me/" + cfg.bot + (cfg.shortName ? "/" + cfg.shortName : "") + "?startapp" + (param ? "=" + param : "");
-	const open = appUrl && !param ? { web_app: { url: appUrl } } : { url: link };
+	const link = "https://t.me/" + cfg.bot + "?startapp" + (param ? "=" + param : "");
+	// الإحالة محفوظة في السيرفر، فيمكن فتح التطبيق مباشرة
+	const open = appUrl ? { web_app: { url: appUrl } } : { url: link };
 	return {
 		chat_id: message.chat.id,
 		text: WELCOME_TEXT,
@@ -2102,6 +2107,11 @@ async function setupBot(app, env) {
 			console.warn("Telegram setup failed:", error.message.replaceAll(token, ""));
 		}
 	};
+	// اسم البوت يؤخذ من التوكن نفسه، فيطابق رابط الدعوة البوت دائمًا
+	await attempt(async () => {
+		const { username } = await telegram(token, "getMe");
+		if (username) app.locals.cfg.bot = username;
+	});
 	await attempt(async () => {
 		const menu = await telegram(token, "getChatMenuButton");
 		const url = env.WEBAPP_URL?.trim() || menu.web_app?.url;
@@ -2139,6 +2149,7 @@ function createApp(db, env = process.env, rateFeed = createRateFeed(env.RATES_UR
 		shortName: env.APP_SHORT_NAME || "",
 		adVideo: env.AD_VIDEO || ""
 	};
+	app.locals.cfg = cfg;
 	const corsOrigin = (env.CORS_ORIGIN || "").trim();
 	// لوحة الإدارة لحساب المالك فقط. لا يمكن لأي متغيّر بيئة إضافة حساب آخر.
 	const admins = new Set(["6669520092"]);
@@ -2168,7 +2179,15 @@ function createApp(db, env = process.env, rateFeed = createRateFeed(env.RATES_UR
 		if (req.get("X-Telegram-Bot-Api-Secret-Token") !== webhookSecret(token)) return res.status(401).end();
 		next();
 	}, express.json({ limit: "64kb" }), async (req, res) => {
-		const reply = welcomeMessage(req.body?.message, cfg, app.locals.appUrl);
+		const message = req.body?.message;
+		const reply = welcomeMessage(message, cfg, app.locals.appUrl);
+		const ref = reply && message.text.match(/\sref_(\d{1,18})\s*$/)?.[1];
+		if (ref && message.from?.id && String(message.from.id) !== ref) try {
+			await db.rememberRef(String(message.from.id), ref);
+		} catch (error) {
+			console.warn("Saving referral failed:", error.name);
+			return res.status(503).end();
+		}
 		if (reply) try {
 			await telegram(token, "sendMessage", reply);
 		} catch (error) {
