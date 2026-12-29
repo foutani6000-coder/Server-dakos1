@@ -2114,7 +2114,7 @@ async function setupBot(app, env) {
 		const url = env.WEBAPP_URL?.trim() || menu.web_app?.url;
 		if (!url) return;
 		app.locals.appUrl = url;
-		await telegram(token, "setChatMenuButton", { menu_button: { type: "web_app", text: "🚀 ابدأ", web_app: { url } } });
+		await telegram(token, "setChatMenuButton", { menu_button: { type: "web_app", text: "🚀 Play", web_app: { url } } });
 	});
 	for (const language_code of ["", "ar", "en", "fr"]) {
 		await attempt(() => telegram(token, "setMyCommands", { language_code, commands: [{ command: "start", description: "✨ ابدأ استخدام Slarcoin" }] }));
