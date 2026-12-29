@@ -610,10 +610,6 @@ function updateFriend(a, id, views, now = Date.now(), rules = {
 	const friend = a.invited.find((f) => f.id === id);
 	if (!friend || views <= friend.views) return;
 	friend.earned ??= (friend.views ? pay.invite : 0) + (friend.views === 3 ? pay.duo : 0);
-	if (friend.views < 3 && views >= 3) {
-		credit(a, "duo", rules.pay.duo, now);
-		friend.earned += rules.pay.duo;
-	}
 	friend.views = Math.min(3, views);
 }
 function check(ok, message = "تم استلام هذه المكافأة بالفعل") {
@@ -639,7 +635,6 @@ function apply(a, type, input = {}, now = Date.now(), options = {}) {
 	if (type === "welcomeGift") {
 		check(a.welcomeAt === null, "تم استلام مكافأة الترحيب أو أن الحساب غير مؤهل");
 		a.welcomeAt = now;
-		if (a.ref && a.totalAds >= 3 && !rules.disabled?.includes("invite")) grant("duo", rules.pay.duo, now);
 		grant("welcomeGift", rules.pay.welcomeGift, now);
 	} else if (type === "daily") {
 		const gift = currentGift(a, rules.days);
@@ -651,7 +646,6 @@ function apply(a, type, input = {}, now = Date.now(), options = {}) {
 		check(a.ads < rules.pay.adLimit, "اكتملت مشاهدات اليوم");
 		a.ads++;
 		a.totalAds++;
-		if (a.ref && a.totalAds === 3 && !rules.disabled?.includes("invite")) grant("duo", rules.pay.duo, now);
 		grant(type, rules.pay.ad, now);
 	} else if (type === "bonus") {
 		check(!a.bonus);
