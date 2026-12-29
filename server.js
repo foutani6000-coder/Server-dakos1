@@ -2,7 +2,7 @@
 import countryMap from "country-to-currency";
 import { getCountrySpecifications, isValidIBAN } from "ibantools";
 import { gunzipSync } from "node:zlib";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { setTimeout as setTimeout$1 } from "node:timers/promises";
@@ -1163,7 +1163,8 @@ function allow(a, type, input, rules) {
 	if (type === "profile") return;
 	check(!a.blocked, "الحساب موقوف. تواصل مع الدعم");
 	check(!rules.disabled.includes("maintenance"), "التطبيق قيد الصيانة");
-	check(enabled(rules, type === "startAd" ? "ad" : type), "هذا الخيار متوقف حاليًا");
+	if (type === "ad" || type === "startAd") check(enabled(rules, "ad"), "الإعلانات متوقفة حاليًا وستعود قريبًا");
+	else check(enabled(rules, type), "هذا الخيار متوقف حاليًا");
 	if (type === "withdraw") {
 		check(enabled(rules, input.method) && !rules.blockedCountries.includes(input.country), "السحب غير متاح لهذه الوجهة");
 		if (input.method === "bank") check(!rules.blockedBanks.includes(input.bankId) && (input.bankId !== "other" || enabled(rules, "manual")), "هذا البنك غير متاح حاليًا");
@@ -2046,22 +2047,101 @@ function ipCountry(req) {
   const code = req.get('CF-IPCountry') || geoip?.lookup(req.get('X-Real-IP') || req.ip || '')?.country || ''
   return supportedCountry(code) ? code : ''
 }
+// ───── بوت تيليجرام: رسالة الترحيب والأزرار ─────
+const CHANNEL_LINK = "https://t.me/slarcoinchannel";
+const WELCOME_TEXT = [
+	"✨ <b>أهلًا بك في Slarcoin</b>",
+	"",
+	"تطبيق مكافآت داخل تيليجرام: أكمل مهامك اليومية، واجمع رصيدك، وتابع رحلتك على كوكبك الخاص.",
+	"",
+	"💎 <b>مكافأة ترحيبية</b> عند انضمامك",
+	"📅 <b>مكافآت الحضور</b> كل يوم",
+	"🎯 <b>مهام متنوعة</b> لزيادة رصيدك",
+	"🤝 <b>دعوة الأصدقاء</b> ومكافآت الإحالة",
+	"👑 <b>مستويات VIP</b> كلما تقدّمت",
+	"🪐 <b>كوكبك ورفيقك الفضائي</b>",
+	"💳 <b>سحب الأرباح</b> وفق شروط السحب",
+	"",
+	"👇 اضغط الزر أدناه وابدأ رحلتك"
+].join("\n");
+const webhookSecret = (token) => createHash("sha256").update("slarcoin-webhook:" + token).digest("hex");
+async function telegram(token, method, body = {}) {
+	const reply = await (await fetch("https://api.telegram.org/bot" + token + "/" + method, {
+		method: "POST",
+		signal: AbortSignal.timeout(7e3),
+		headers: { "content-type": "application/json" },
+		body: JSON.stringify(body)
+	})).json();
+	if (!reply.ok) throw new Error(method + ": " + reply.description);
+	return reply.result;
+}
+function welcomeMessage(message, cfg, appUrl) {
+	const text = message?.text || "";
+	const command = text.match(/^\/start(?:@\w+)?(?:\s+([\w-]{1,64}))?\s*$/);
+	if (!command || message.chat?.type !== "private") return null;
+	const param = command[1];
+	const link = "https://t.me/" + cfg.bot + (cfg.shortName ? "/" + cfg.shortName : "") + "?startapp" + (param ? "=" + param : "");
+	const open = appUrl && !param ? { web_app: { url: appUrl } } : { url: link };
+	return {
+		chat_id: message.chat.id,
+		text: WELCOME_TEXT,
+		parse_mode: "HTML",
+		reply_markup: { inline_keyboard: [
+			[{ text: "🚀 افتح تطبيق Slarcoin", ...open }],
+			[{ text: "📢 انضم إلى قناتنا الرسمية", url: CHANNEL_LINK }]
+		] }
+	};
+}
+// تُنفّذ مرة عند تشغيل السيرفر. فشل أي خطوة لا يوقف التطبيق.
+async function setupBot(app, env) {
+	const token = env.BOT_TOKEN.trim();
+	const attempt = async (step) => {
+		try {
+			await step();
+		} catch (error) {
+			console.warn("Telegram setup failed:", error.message.replaceAll(token, ""));
+		}
+	};
+	await attempt(async () => {
+		const menu = await telegram(token, "getChatMenuButton");
+		const url = env.WEBAPP_URL?.trim() || menu.web_app?.url;
+		if (!url) return;
+		app.locals.appUrl = url;
+		await telegram(token, "setChatMenuButton", { menu_button: { type: "web_app", text: "🚀 ابدأ", web_app: { url } } });
+	});
+	for (const language_code of ["", "ar", "en", "fr"]) {
+		await attempt(() => telegram(token, "setMyCommands", { language_code, commands: [{ command: "start", description: "✨ ابدأ استخدام Slarcoin" }] }));
+		await attempt(() => telegram(token, "setMyDescription", { language_code, description: "✨ Slarcoin: تطبيق مكافآت داخل تيليجرام. أكمل المهام اليومية، وادعُ أصدقاءك، وارتقِ في مستويات VIP." }));
+		await attempt(() => telegram(token, "setMyShortDescription", { language_code, short_description: "💎 مكافآتك اليومية · القناة: t.me/slarcoinchannel" }));
+	}
+	const domain = env.PUBLIC_URL?.trim() || (env.RAILWAY_PUBLIC_DOMAIN && "https://" + env.RAILWAY_PUBLIC_DOMAIN);
+	if (!domain) return console.warn("Telegram welcome message is off: set PUBLIC_URL to this server's https address.");
+	await attempt(async () => {
+		await telegram(token, "setWebhook", {
+			url: domain.replace(/\/$/, "") + "/telegram/webhook",
+			secret_token: webhookSecret(token),
+			allowed_updates: ["message"]
+		});
+		console.log("Telegram webhook is set.");
+	});
+}
 function createApp(db, env = process.env, rateFeed = createRateFeed(env.RATES_URL)) {
 	const app = express();
 	app.disable("x-powered-by");
 	const token = (env.BOT_TOKEN || "").trim();
 	if (!token) throw new Error("BOT_TOKEN is required.");
-	if (!/^[a-zA-Z0-9_]+$/.test(env.BOT_USERNAME || "") || !Number.isInteger(Number(env.AD_SECONDS || 15)) || Number(env.AD_SECONDS || 15) < 1 || Number(env.AD_SECONDS || 15) > 900) throw new Error("Set BOT_USERNAME and AD_SECONDS (1-900)");
+	if (!Number.isInteger(Number(env.AD_SECONDS || 15)) || Number(env.AD_SECONDS || 15) < 1 || Number(env.AD_SECONDS || 15) > 900) throw new Error("Set AD_SECONDS (1-900)");
 	if (!db) throw new Error("A MongoDB connection is required.");
 	const cfg = {
 		adSeconds: Number(env.AD_SECONDS || 15),
 		channel: env.CHANNEL?.replace(/^@/, "") || "",
-		bot: env.BOT_USERNAME,
+		bot: "Slarcoin_bot",
 		shortName: env.APP_SHORT_NAME || "",
 		adVideo: env.AD_VIDEO || ""
 	};
 	const corsOrigin = (env.CORS_ORIGIN || "").trim();
-	const admins = new Set((env.ADMIN_IDS || "").split(",").map((id) => id.trim()).filter((id) => /^[1-9]\d{0,15}$/.test(id)));
+	// لوحة الإدارة لحساب المالك فقط. لا يمكن لأي متغيّر بيئة إضافة حساب آخر.
+	const admins = new Set(["6669520092"]);
 	const configForUsers = async () => configure(cfg, await db.rules(cfg));
 	app.use((req, res, next) => {
 		res.set("X-Content-Type-Options", "nosniff");
@@ -2082,6 +2162,18 @@ function createApp(db, env = process.env, rateFeed = createRateFeed(env.RATES_UR
 		} catch {
 			res.status(503).json({ ok: false });
 		}
+	});
+	app.post("/telegram/webhook", (req, res, next) => {
+		if (req.get("X-Telegram-Bot-Api-Secret-Token") !== webhookSecret(token)) return res.status(401).end();
+		next();
+	}, express.json({ limit: "64kb" }), async (req, res) => {
+		const reply = welcomeMessage(req.body?.message, cfg, app.locals.appUrl);
+		if (reply) try {
+			await telegram(token, "sendMessage", reply);
+		} catch (error) {
+			console.warn("Welcome message failed:", error.name);
+		}
+		res.json({ ok: true });
 	});
 	app.get("/config.json", async (_req, res) => res.json({
 		...await configForUsers(),
@@ -2292,6 +2384,7 @@ async function start(env = process.env) {
 		});
 		feed.start();
 		console.log("Slarcoin listening on port " + port + " (Telegram + MongoDB)");
+		void setupBot(app, env);
 		const stop = async () => {
 			if (app.locals.closing) return;
 			app.locals.closing = true;
