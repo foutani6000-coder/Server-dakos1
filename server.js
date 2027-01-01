@@ -1975,6 +1975,305 @@ async function store(env = process.env) {
 			});
 		}
 		return {
+			// BEGIN new social routes
+			mountSocialRoutes(app, { cfg, token, admins, limit }) {
+				const catalogKey = "social:catalog";
+				const catalog = async (opt = {}) => {
+					const row = await control.findOne({ _id: catalogKey }, opt);
+					return { version: row?.version ?? 0, items: row?.items ?? [] };
+				};
+				const actorTask = async (req, opt = {}) => {
+					const id = req.user.id;
+					const task = (await catalog(opt)).items.find((t) => t.id === req.body.taskId && t.active);
+					check(task, "المهمة غير متاحة");
+					check(task.revision === req.body.taskRevision, "تغيّرت المهمة، أعد فتح صفحة المهام");
+					const policy = await rules(cfg, opt);
+					const row = await read(id, opt);
+					check(row?.account, "افتح حسابك أولًا");
+					allow(row.account, "mission", {}, policy);
+					if (task.kind !== "name") check(enabled(policy, "invite"), "الدعوات متوقفة مؤقتًا");
+					check(!row.account.missions?.includes(task.id));
+					return { task, row, policy };
+				};
+				const referral = (id) => "https://t.me/" + cfg.bot + "?start=ref_" + id;
+				const waitKey = (task, id) => task.id + ":wait:" + id;
+				const remaining = (wait, task, now) =>
+					wait?.revision === task.revision ? Math.max(0, Math.ceil((wait.readyAt - now) / 1000)) : null;
+
+				app.post("/api/admin/engagement", async (req, res) => {
+					// Both arrays append on redemption. The ledger prepends. Never infer historical amounts from today's price.
+					const usage = [];
+					const cursor = users.aggregate([
+						{
+							$match: {
+								$or: [{ "account.promos.0": { $exists: true } }, { "account.missions.0": { $exists: true } }]
+							}
+						},
+						{
+							$project: {
+								codes: "$account.promos",
+								tasks: "$account.missions",
+								log: {
+									$filter: {
+										input: { $ifNull: ["$account.log", []] },
+										as: "e",
+										cond: { $in: ["$$e.kind", ["promo", "mission"]] }
+									}
+								}
+							}
+						}
+					]);
+					for await (const row of cursor) {
+						for (const [kind, keys] of [
+							["promo", row.codes],
+							["mission", row.tasks]
+						]) {
+							if (!keys?.length) continue;
+							const ledger = row.log.filter((e) => e.kind === kind).reverse();
+							keys.forEach((key, i) => {
+								const entry = ledger.length === keys.length ? ledger[i] : ledger.find((e) => e.taskId === key);
+								usage.push({
+									kind,
+									key,
+									user: row._id,
+									at: entry?.at ?? null,
+									amount: entry?.amount ?? null,
+									proof: entry?.proof
+								});
+							});
+						}
+					}
+					res.json({ ...(await catalog()), usage, asOf: Date.now() });
+				});
+
+				app.post("/api/admin/social-task", async (req, res) => {
+					const { version, id, kind, reward, active, delay } = req.body;
+					const title = typeof req.body.title === "string" ? req.body.title.trim() : "";
+					check(
+						["name", "bio", "story"].includes(kind) && title.length >= 2 && title.length <= 55,
+						"راجع نوع المهمة وعنوانها"
+					);
+					check(
+						Number.isSafeInteger(reward) && reward > 0 && reward <= 1000000 && typeof active === "boolean",
+						"راجع قيمة المكافأة وحالة النشر"
+					);
+					if (kind === "story")
+						check(Number.isInteger(delay) && delay >= 10 && delay <= 86400, "حدّد مهلة بين 10 و86400 ثانية");
+					res.json(
+						await transact(async (opt, writes) => {
+							const current = await catalog(opt);
+							check(version === current.version, "تغيّرت المهام، حدّث الصفحة أولًا");
+							const previous = current.items.find((t) => t.id === id);
+							check(!id || previous?.kind === kind, "لا يمكن تغيير نوع مهمة محفوظة");
+							check(previous || current.items.length < 50, "وصلت لحد المهام");
+							check(
+								!active || !current.items.some((t) => t.id !== id && t.kind === kind && t.active),
+								"أوقف المهمة المنشورة من نفس النوع أولًا"
+							);
+							const now = Date.now();
+							const item = {
+								id: previous?.id ?? "social:" + randomUUID(),
+								kind,
+								title,
+								reward,
+								active,
+								delay: kind === "story" ? delay : 0,
+								created: previous?.created ?? now,
+								updated: now,
+								revision: version + 1
+							};
+							const fields = {
+								version: version + 1,
+								items: previous ? current.items.map((t) => (t.id === id ? item : t)) : [item, ...current.items]
+							};
+							writes.push(
+								{ table: "control", id: catalogKey, fields },
+								{
+									table: "audits",
+									id: new ObjectId(),
+									fields: {
+										actor: req.user.id,
+										action:
+											(previous ? "تعديل مهمة " : "إضافة مهمة ") +
+											title +
+											(active ? " · منشورة" : " · متوقفة"),
+										target: item.id,
+										at: now
+									}
+								}
+							);
+							return fields;
+						})
+					);
+				});
+
+				app.post("/api/social/tasks", async (req, res) => {
+					const policy = await rules(cfg);
+					const items = (await catalog()).items.filter(
+						(t) => t.active && enabled(policy, "mission") && (t.kind === "name" || enabled(policy, "invite"))
+					);
+					res.json({ items });
+				});
+
+				// The authenticated user only chooses a task. Identity, reward and URLs always come from the server.
+				app.post("/api/social/story", limit(12, "انتظر قليلًا قبل طلب صورة أخرى"), async (req, res) => {
+					const id = req.user.id;
+					const policy = await rules(cfg);
+					const row = await read(id);
+					check(row?.account, "افتح حسابك أولًا");
+					allow(row.account, "invite", {}, policy);
+					let left = null;
+					if (req.body.taskId) {
+						const { task } = await actorTask(req);
+						check(task.kind === "story", "اختر مهمة الستوري");
+						const wait = await control.findOne({ _id: waitKey(task, id) });
+						left = remaining(wait, task, Date.now());
+					}
+					const key = "story:media:" + id;
+					let media = await control.findOne({ _id: key });
+					if (!media || media.until < Date.now() + 120000) {
+						media = { ticket: randomUUID(), until: Date.now() + 1800000 };
+						await control.updateOne({ _id: key }, { $set: media }, { upsert: true });
+					}
+					res.json({ path: "/story-media/" + id + "/" + media.ticket + ".jpg", url: referral(id), left });
+				});
+				app.post("/api/social/start", limit(10, "انتظر قليلًا ثم أعد المحاولة"), async (req, res) => {
+					const id = req.user.id;
+					res.json(
+						await transact(async (opt, writes) => {
+							const { task } = await actorTask(req, opt);
+							check(task.kind === "story", "اختر مهمة الستوري");
+							const key = waitKey(task, id);
+							const wait = await control.findOne({ _id: key }, opt);
+							const now = Date.now();
+							const left = remaining(wait, task, now);
+							if (left !== null) return { left };
+							writes.push({
+								table: "control",
+								id: key,
+								fields: { revision: task.revision, readyAt: now + 1000 * task.delay }
+							});
+							return { left: task.delay };
+						})
+					);
+				});
+				let artwork;
+				const cache = new Map();
+				async function renderStory(id) {
+					const [{ createCanvas, loadImage, GlobalFonts }, { default: QR }] = await Promise.all([
+						import("@napi-rs/canvas"),
+						import("qrcode")
+					]);
+					if (!artwork) {
+						GlobalFonts.registerFromPath(fileURLToPath(new URL("./story/links.ttf", import.meta.url)), "SlarLinks");
+						artwork = await loadImage(fileURLToPath(new URL("./story/lion.webp", import.meta.url)));
+					}
+					const canvas = createCanvas(1080, 1920);
+					const g = canvas.getContext("2d");
+					g.drawImage(artwork, 0, 0);
+					g.textAlign = "center";
+					g.fillStyle = "#ffda96";
+					g.font = "bold 40px SlarLinks";
+					g.fillText("@" + cfg.bot, 540, 1152, 750);
+					const url = referral(id);
+					g.fillStyle = "#fff7e8";
+					g.font = "bold 35px SlarLinks";
+					g.fillText(url, 650, 1707, 678);
+					const qr = QR.create(url, { errorCorrectionLevel: "M" }).modules;
+					const size = Math.floor(190 / (qr.size + 8));
+					const pad = Math.floor((190 - qr.size * size) / 2);
+					g.fillStyle = "#1f100c";
+					for (let y = 0; y < qr.size; y++)
+						for (let x = 0; x < qr.size; x++)
+							if (qr.get(y, x)) g.fillRect(94 + pad + x * size, 1563 + pad + y * size, size, size);
+					return canvas.encode("jpeg", 94);
+				}
+				// Telegram downloads this JPEG without an Authorization header. Only a short-lived random URL can retrieve it.
+				app.get("/story-media/:id/:ticket.jpg", async (req, res) => {
+					const { id, ticket } = req.params;
+					if (!/^\d{1,18}$/.test(id) || !/^[a-f0-9-]{36}$/.test(ticket)) return res.sendStatus(404);
+					const media = await control.findOne({ _id: "story:media:" + id, ticket, until: { $gt: Date.now() } });
+					if (!media) return res.sendStatus(404);
+					if (!cache.has(ticket)) {
+						if (cache.size >= 16) cache.delete(cache.keys().next().value);
+						cache.set(ticket, renderStory(id));
+					}
+					try {
+						const image = await cache.get(ticket);
+						res.set({
+							"Cache-Control": "private, no-store",
+							"Content-Disposition": 'inline; filename="Slarcoin.jpg"',
+							"X-Robots-Tag": "noindex"
+						})
+							.type("jpg")
+							.send(image);
+					} catch (e) {
+						cache.delete(ticket);
+						console.warn("Story image unavailable:", e.name);
+						res.status(503).json({ error: "تعذّر تجهيز صورة الستوري" });
+					}
+				});
+
+				app.post("/api/social/verify", limit(8, "انتظر دقيقة ثم حاول مجددًا"), async (req, res) => {
+					const id = req.user.id;
+					const { task } = await actorTask(req);
+					if (task.kind === "story") {
+						check(req.body.confirmed === true, "أكّد أنك نشرت الستوري برابطك");
+					} else {
+						let chat;
+						try {
+							chat = await telegram(token, "getChat", { chat_id: Number(id) });
+						} catch {
+							return res.status(503).json({ error: "تعذّر قراءة ملفك. افتح محادثة البوت واضغط بدء ثم أعد المحاولة." });
+						}
+						check(chat?.type === "private" && String(chat.id) === id, "تعذّر التحقق من حسابك");
+						if (task.kind === "name") {
+							const name = [chat.first_name, chat.last_name].join(" ").normalize("NFC").replace(/\s+/gu, " ");
+							check(name.includes("Slarcoin 🌱"), "لم نجد Slarcoin 🌱 في اسمك. احفظ التغيير وأعد المحاولة.");
+						} else {
+							check(chat.bio, "لم تظهر نبذتك للبوت. تأكد من حفظها وإعدادات الخصوصية.");
+							const found = chat.bio.match(
+								/(?:^|[\s(،:])(?:https?:\/\/)?t\.me\/(\w+)\?start=ref_(\d+)(?=$|[\s)،!]|\.(?=\s|$))/gu
+							);
+							check(
+								found?.some((s) => {
+									const match = s.match(/t\.me\/(\w+)\?start=ref_(\d+)/u);
+									return match?.[1].toLowerCase() === cfg.bot.toLowerCase() && match[2] === id;
+								}),
+								"لم نجد رابط إحالتك الصحيح في النبذة. انسخه كاملًا ثم أعد المحاولة."
+							);
+						}
+					}
+					// Re-read the job and account inside the existing serialized writer before granting credit.
+					const { account, policy, now } = await transact(async (opt, writes) => {
+						const { task: current, row, policy } = await actorTask(req, opt);
+						check(current.revision === task.revision, "تغيّرت المهمة. أعد فتحها.");
+						const now = Date.now();
+						if (current.kind === "story") {
+							const wait = await control.findOne({ _id: waitKey(current, id) }, opt);
+							check(remaining(wait, current, now) === 0, "ابدأ المشاركة وانتظر انتهاء المهلة أولًا");
+						}
+						const a = row.account;
+						const before = a.xp;
+						apply(a, "mission", { taskId: current.id }, now, { rules: { ...policy, tasks: [current] } });
+						Object.assign(a.log[0], {
+							taskId: current.id,
+							proof: current.kind === "story" ? "declaration" : "getChat"
+						});
+						saveAccount(writes, row, a, a.xp - before, now, now);
+						return { account: a, policy, now };
+					});
+					const safe = await forUser(account, now);
+					res.json({
+						...safe,
+						view: accountView(safe, policy),
+						admin: admins.has(id),
+						detectedCountry: ipCountry(req),
+						revision: policy.version
+					});
+				});
+			},
+			// END new social routes
 			run,
 			// أول دعوة يصل بها المستخدم هي المعتمدة
 			rememberRef: (id, ref) => control.updateOne({ _id: "ref:" + id }, { $setOnInsert: { ref, at: Date.now() } }, { upsert: true }),
@@ -2230,6 +2529,7 @@ function createApp(db, env = process.env, rateFeed = createRateFeed(env.RATES_UR
 			if (!admins.has(req.user.id)) return res.status(403).json({ error: "ليس لديك إذن الإدارة" });
 			next();
 		});
+		db.mountSocialRoutes?.(app, { cfg, token, admins, limit });
 		for (const action of adminRoutes) app.post("/api/admin/" + action, async (req, res) => {
 			res.json(await db.admin(req.user.id, action, req.body, cfg, admins));
 		});
